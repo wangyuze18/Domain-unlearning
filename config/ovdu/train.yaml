@@ -1,12 +1,18 @@
 forget: art
-shots: 8
 seed: 0
 class_seed: 0
 gamma: [0.25, 0.5, 0.75, 1.0]
+shots: 8  # 1, 4, 8
+num_workers: 4
+save_model: false
+
+# OVDU Appendix A.2, search grids
+lambda_pref: 0.5  # 0.5, 1, 2, 5
+m_confuse: 0.3  # 0.3, 0.5, 0.75
+fisher_threshold: null  # Author's per-domain choice, or 0.15, 0.3, 0.5, 0.7
+
+# OVDU Appendix A.2, fixed
 epochs: 10
 batch_size: 64
-num_workers: 4
 lr: 0.00001
 weight_decay: 0.01
-fisher_threshold: null  # Use the authors' threshold for each domain.
-save_model: false

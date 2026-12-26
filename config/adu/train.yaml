@@ -1,10 +1,14 @@
 forget: art
-shots: 8
 seed: 1
-epochs: 50
+class_seed: 0
+gamma: [0.25, 0.5, 0.75, 1.0]
+shots: 8  # 1, 2, 4, 8, 16
 batch_size: 128
 num_workers: 8
+save_model: false
+
+# ADU §4.1, fixed
+epochs: 50
 lr: 0.0025
 domainloss_weight: 30.0
-mmd_weight: 0.5
-save_model: false
+mmd_weight: 10.0

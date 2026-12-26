@@ -36,8 +36,13 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(
             (adu.epochs, adu.shots, adu.batch_size, test.batch_size), (50, 8, 128, 100)
         )
+        self.assertEqual((adu.lr, adu.domainloss_weight, adu.mmd_weight), (0.0025, 30, 10))
         args, ovdu, test = parse(["--method", "ovdu"])
         self.assertEqual((ovdu.epochs, ovdu.shots, ovdu.lr, test.batch_size), (10, 8, 1e-5, 64))
+        self.assertEqual(
+            (ovdu.lambda_pref, ovdu.m_confuse, ovdu.fisher_threshold), (0.5, 0.3, None)
+        )
+        self.assertEqual((adu.gamma, adu.class_seed), (ovdu.gamma, ovdu.class_seed))
         self.assertEqual(list(output_folders(args, ovdu)), [0.25, 0.5, 0.75, 1.0])
         self.assertFalse(adu.save_model or ovdu.save_model)
 
@@ -60,11 +65,51 @@ class ProtocolTests(unittest.TestCase):
                     "--gamma",
                     "0.5",
                     "--shots",
-                    "0",
+                    "4",
                 ]
             )
             self.assertFalse(cfg.save_model or test.save_predictions)
-            self.assertEqual((cfg.shots, cfg.gamma, test.batch_size), (0, [0.5], 32))
+            self.assertEqual((cfg.shots, cfg.gamma, test.batch_size), (4, [0.5], 32))
+
+    def test_paper_settings(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.yaml"
+            path.write_text("lambda_pref: 2\nm_confuse: 0.75\nfisher_threshold: 0.7\n")
+            _, cfg, _ = parse(["--method", "ovdu", "--config", str(path)])
+            self.assertEqual((cfg.lambda_pref, cfg.m_confuse, cfg.fisher_threshold), (2, 0.75, 0.7))
+            for method, value in (
+                ("adu", "mmd_weight: 0.5"),
+                ("adu", "lr: 0.01"),
+                ("adu", "epochs: 10"),
+                ("ovdu", "batch_size: 32"),
+                ("ovdu", "lambda_pref: 3"),
+                ("ovdu", "m_confuse: 0.1"),
+                ("ovdu", "fisher_threshold: 0.2"),
+            ):
+                path.write_text(value)
+                with (
+                    self.subTest(value=value),
+                    redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit),
+                ):
+                    parse(["--method", method, "--config", str(path)])
+
+    def test_adu_class_fractions(self):
+        args, cfg, _ = parse(
+            [
+                "--method",
+                "adu",
+                "--class-fraction",
+                "0.25",
+                "0.5",
+                "--class-seed",
+                "7",
+                "--shots",
+                "2",
+            ]
+        )
+        self.assertEqual((cfg.class_seed, cfg.shots), (7, 2))
+        self.assertEqual([p.name for p in output_folders(args, cfg).values()], ["cf0.25", "cf0.5"])
 
     def test_no_save_and_summary(self):
         preds = {d: {"preds": np.array([0, 1]), "labels": np.array([0, 0])} for d in DOMAINS}
@@ -87,6 +132,9 @@ class ProtocolTests(unittest.TestCase):
         for extra in (
             ["--method", "joint"],
             ["--method", "adu", "--shots", "-1"],
+            ["--method", "ovdu", "--shots", "2"],
+            ["--method", "adu", "--gamma", "0.3"],
+            ["--method", "adu", "--gamma", "0.5", "0.5"],
             ["--method", "ovdu", "--gamma", "0.5", "0.5"],
             ["--method", "adu", "--test", "missing.pt"],
         ):
