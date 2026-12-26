@@ -1,0 +1,10 @@
+forget: art
+shots: 8
+seed: 1
+epochs: 50
+batch_size: 128
+num_workers: 8
+lr: 0.0025
+domainloss_weight: 30.0
+mmd_weight: 0.5
+save_model: false
