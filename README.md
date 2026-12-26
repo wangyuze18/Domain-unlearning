@@ -27,6 +27,8 @@ python summarize.py outputs > summary.csv
 
 - `--forget` 可选 `art`、`clipart`、`product`、`real_world`。`--gamma`（同 `--class-fraction`）默认依次运行 0.25、0.5、0.75、1，对应 16、32、49、65 个已见类。用 `--gamma 1` 运行 ADU 原论文的全类别实验。
 - `--class-seed` 默认 0，决定类别划分。`--shots` 指每域每个已见类抽取的图片数，抽样沿用 OVDU 的固定种子 42。`--seed` 控制训练随机性。两个方法的训练集都排除未见类，评估都使用完整 65 类。
+- 两个方法共用同一套 DataLoader。每个 γ 只有一个训练加载器，每步最多取 64 张遗忘图和 64 张保留图，短侧循环，尾批保留。批次顺序由 `--class-seed` 决定。ADU 使用整批，OVDU 按域标签拆分。Fisher 预计算后从同一首轮顺序开始训练。
+- 全部 γ 共用一个顺序测试加载器。训练和测试均采用 OpenCLIP 的 224 像素缩放、中心裁剪和归一化。相较于作者 ADU 的实现，这里取消了随机裁剪和水平翻转，并采用 OVDU 的配对采样。
 - `--config` 可以只写需要覆盖的训练字段，命令行优先。`--test-config` 指定完整的测试 YAML，训练后评估和单独复测共用。
 - 两种方法默认 `save_model: false`。加 `--save-model` 写入 `final.pt`，加 `--no-save-model` 可覆盖配置里的保存选项。`--test` 从权重读取训练配置，结果默认写入同级 `test/`。重复实验请用 `--output` 指定新目录。
 
@@ -45,8 +47,8 @@ python summarize.py outputs > summary.csv
 
 - [train.py](train.py) 负责命令行、配置、模型保存和加载。
 - [officehome.py](officehome.py) 准备固定的 12,530 张训练图和 3,058 张测试图，重复图片留在训练侧。
-- [method/data.py](method/data.py) 统一读取 Office-Home，按 OVDU 的规则选类、抽样和构建加载器。ADU 使用带域标签的混合批次，OVDU 分开加载遗忘和保留样本。
-- [method/official_adu.py](method/official_adu.py) 复用作者的视觉编码器、训练更新和评估，保留随机裁剪与翻转。
+- [method/data.py](method/data.py) 统一读取 Office-Home、选类、抽样、构建批次和按域整理预测。每批包含 `img`、`label`、`domain`。
+- [method/official_adu.py](method/official_adu.py) 复用作者的视觉编码器、训练更新和评估。
 - [method/official_ovdu.py](method/official_ovdu.py) 复用作者的 Fisher 掩码、TMS 训练和评估。每个 γ 从同一份初始视觉权重开始。
 - `results/` 存放历史报告，包括关闭文本提示的 ADU 对照。当前训练无需读取这些报告。
 

@@ -13,6 +13,6 @@ fisher_threshold: null  # Author's per-domain choice, or 0.15, 0.3, 0.5, 0.7
 
 # OVDU Appendix A.2, fixed
 epochs: 10
-batch_size: 64
+batch_size: 64  # per side, shared with ADU
 lr: 0.00001
 weight_decay: 0.01

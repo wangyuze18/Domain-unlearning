@@ -33,9 +33,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_official_defaults(self):
         _, adu, test = parse(["--method", "adu"])
-        self.assertEqual(
-            (adu.epochs, adu.shots, adu.batch_size, test.batch_size), (50, 8, 128, 100)
-        )
+        self.assertEqual((adu.epochs, adu.shots, adu.batch_size, test.batch_size), (50, 8, 64, 64))
         self.assertEqual((adu.lr, adu.domainloss_weight, adu.mmd_weight), (0.0025, 30, 10))
         args, ovdu, test = parse(["--method", "ovdu"])
         self.assertEqual((ovdu.epochs, ovdu.shots, ovdu.lr, test.batch_size), (10, 8, 1e-5, 64))

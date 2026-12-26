@@ -15,6 +15,7 @@ PAPER_SETTINGS = {
     "adu": {
         "epochs": (50,),
         "lr": (0.0025,),
+        "batch_size": (64,),
         "domainloss_weight": (30,),
         "mmd_weight": (10,),
         "shots": (1, 2, 4, 8, 16),
@@ -56,6 +57,8 @@ def parse(argv=None):
     args = p.parse_args(argv)
     root = CONFIG / args.method
     test = argparse.Namespace(**read_config(args.test_config or root / "test.yaml"))
+    if not hasattr(test, "num_workers"):
+        test.num_workers = 4
     if test.batch_size < 1 or not isinstance(test.save_predictions, bool):
         p.error("invalid batch_size or save_predictions in test configuration")
     keys = ("forget", "shots", "seed", "class_seed", "gamma", "save_model")
@@ -159,6 +162,9 @@ def main():
     for folder in folders.values():
         if folder.exists() and any(folder.iterdir()):
             raise FileExistsError(f"{folder} is not empty. Select a different --output.")
+    from method.data import OfficeHome
+
+    data = OfficeHome(args.data, cfg, test)
     if args.method == "adu":
         from method.official_adu import run
     else:
@@ -166,7 +172,8 @@ def main():
 
     for folder in folders.values():
         folder.mkdir(parents=True, exist_ok=True)
-    for gamma, model, predictions, metrics in run(args, cfg, test, state, folders):
+    runs = ((g, folder, *data.training(g)) for g, folder in folders.items())
+    for gamma, model, predictions, metrics in run(args, data, state, runs):
         single = argparse.Namespace(**(vars(cfg) | {"gamma": [gamma]}))
         save_run(folders[gamma], args, single, test, model, predictions, metrics)
 
