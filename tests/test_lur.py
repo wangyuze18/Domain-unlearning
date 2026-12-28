@@ -4,18 +4,16 @@ import io
 import unittest
 from contextlib import redirect_stderr
 from copy import deepcopy
-from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import torch
+import torch.nn.functional as F
+
+from method.lur.model import VisualLUR, load_clip
+from method.lur.training import lur_loss, train_lur
 from train import parse
-
-if find_spec("torch"):
-    import torch
-    import torch.nn.functional as F
-
-    from method.official_lur import VisualLUR, load_clip, lur_loss, train_lur
 
 
 class LURConfigTests(unittest.TestCase):
@@ -63,7 +61,6 @@ class LURConfigTests(unittest.TestCase):
                 parse(["--method", *args])
 
 
-@unittest.skipUnless(find_spec("torch"), "requires PyTorch")
 class LURTests(unittest.TestCase):
     def setUp(self):
         rng = torch.Generator().manual_seed(11)
@@ -168,7 +165,6 @@ class LURTests(unittest.TestCase):
         torch.testing.assert_close(self.model.text, text)
         torch.testing.assert_close(self.model.scale, scale)
 
-    @unittest.skipUnless(find_spec("open_clip"), "requires OpenCLIP")
     def test_only_vit_changes_with_second_order_attention(self):
         import open_clip
 

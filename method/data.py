@@ -6,16 +6,30 @@ import warnings
 from collections import defaultdict
 from itertools import cycle
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import torch
 from open_clip import image_transform
-from torch.utils.data import BatchSampler, DataLoader, SubsetRandomSampler
+from PIL import Image
+from torch.utils.data import BatchSampler, DataLoader, Dataset, SubsetRandomSampler
+from torchvision.datasets import ImageFolder
 
-from method.ovdu.OVDU.dataloaders import officehome
-from method.ovdu.OVDU.dataloaders.data_loading import ImagePathDataset
 from officehome import DOMAINS
+
+
+def load_splits(root):
+    """Use the same sorted class IDs for every domain and both splits."""
+    train, val = {}, {}
+    classes = None
+    for domain in DOMAINS:
+        for split, dest in (("train", train), ("val", val)):
+            folder = ImageFolder(root / domain / split)
+            if classes is None:
+                classes = folder.classes
+            elif folder.classes != classes:
+                raise ValueError(f"Class folders in {domain}/{split} differ from art/train.")
+            dest[domain] = folder.samples
+    return train, val, [name.replace("_", " ") for name in classes]
 
 
 def sample_support(train, shots, seed):
@@ -33,10 +47,18 @@ def sample_support(train, shots, seed):
     return support
 
 
-class DomainImages(ImagePathDataset):
+class DomainImages(Dataset):
+    def __init__(self, samples, transform):
+        self.samples = samples
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.samples)
+
     def __getitem__(self, index):
-        image, label = super().__getitem__(index)
-        path, _ = self.samples[index]
+        path, label = self.samples[index]
+        with Image.open(path) as source:
+            image = self.transform(source.convert("RGB"))
         domain = Path(path).parents[2].name  # domain/split/class/image
         return {"img": image, "label": label, "domain": DOMAINS.index(domain)}
 
@@ -71,7 +93,7 @@ class OfficeHome:
                     f"Using existing data split (seed {self.split_seed}) with run seed {cfg.seed}. "
                     "To change the split, run officehome.py with --seed and a new --out."
                 )
-        train, self.val, self.classnames, _ = officehome.load(SimpleNamespace(data_root=self.root))
+        train, self.val, self.classnames = load_splits(self.root)
         self.cfg = cfg
         self.others = [d for d in DOMAINS if d not in cfg.forget]
         self.support = sample_support(train, cfg.shots, cfg.seed)
@@ -81,7 +103,7 @@ class OfficeHome:
         self.transform = image_transform(224, is_train=False)
         rows = [row for d in DOMAINS for row in self.val[d]]
         self.test_loader = DataLoader(
-            DomainImages(self.root, rows, self.transform),
+            DomainImages(rows, self.transform),
             batch_size=test.batch_size,
             generator=torch.Generator().manual_seed(cfg.seed),
             num_workers=test.num_workers,
@@ -98,7 +120,7 @@ class OfficeHome:
             side.extend(sample for sample in samples if sample[1] in seen)
         rng = torch.Generator().manual_seed(cfg.seed)
         loader = DataLoader(
-            DomainImages(self.root, forget + retain, self.transform),
+            DomainImages(forget + retain, self.transform),
             batch_sampler=PairedBatches(len(forget), len(retain), cfg.batch_size, rng),
             generator=rng,
             num_workers=cfg.num_workers,

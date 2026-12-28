@@ -1,8 +1,7 @@
-"""Check support selection with the upstream Office-Home loader, without weights or CUDA."""
+"""Check support selection with the shared Office-Home loader, without weights or CUDA."""
 
 import random
 import unittest
-from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,12 +12,6 @@ from officehome import DOMAINS
 from train import parse, seed_everything
 
 
-@unittest.skipUnless(
-    find_spec("torchvision")
-    and find_spec("open_clip")
-    and (Path(__file__).resolve().parents[1] / "method/ovdu/OVDU").is_dir(),
-    "requires OpenCLIP, torchvision and the upstream OVDU checkout",
-)
 class DataTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -90,7 +83,7 @@ class DataTests(unittest.TestCase):
     def test_joint_batches_and_fisher_replay(self):
         import torch
 
-        from method.official_ovdu import fisher_views
+        from method.ovdu.fisher import fisher_views
 
         for domains in (["art"], ["product", "art"], ["art", "clipart", "real_world"]):
             with self.subTest(domains=domains):
@@ -122,7 +115,7 @@ class DataTests(unittest.TestCase):
                             self.assertFalse(mask[len(yf) :].any())
 
     def test_fisher_threshold(self):
-        from method.official_ovdu import fisher_threshold
+        from method.ovdu.fisher import fisher_threshold
 
         for domains in (["real_world"], ["art"], ["art", "real_world"], ["clipart", "product"]):
             _, cfg, _ = parse(["--method", "ovdu", "--forget", *domains])
@@ -136,7 +129,8 @@ class DataTests(unittest.TestCase):
         import torch
         from torch import nn
 
-        from method.official_lur import VisualLUR, run
+        from method.lur import run
+        from method.lur.model import VisualLUR
 
         class Vision(nn.Module):
             def __init__(self):
@@ -157,7 +151,7 @@ class DataTests(unittest.TestCase):
         args, _, _ = parse(["--method", "lur", "--device", "cpu"])
         seed_everything(7)
         initial = VisualLUR(Vision(), torch.randn(8, 3), torch.tensor(1.0))
-        with patch("method.official_lur.load_clip", side_effect=lambda *args: deepcopy(initial)):
+        with patch("method.lur.model.load_clip", side_effect=lambda *args: deepcopy(initial)):
             _, trained = list(run(args, data, None, runs([0.5, 1.0])))
             _, model, pred, metrics = trained
             self.assertEqual(metrics["editable"], "visual")

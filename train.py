@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+from method import METHODS, get_method
 from officehome import (
     CLIP_SHA256,
     CONFIG,
@@ -61,7 +62,7 @@ def seed_everything(seed):
 
 def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--method", required=True, choices=("adu", "ovdu", "lur"))
+    p.add_argument("--method", required=True, choices=tuple(METHODS))
     p.add_argument("--config", type=Path, help="override values in the method's train.yaml")
     p.add_argument("--test-config", type=Path, help="replace the method's test.yaml")
     p.add_argument("--test", type=Path, metavar="FINAL.PT", help="evaluate without training")
@@ -184,8 +185,9 @@ def save_run(folder, args, cfg, test, model, predictions, metrics):
     print("Top-1 (%)", accuracy, "\nResults", folder, flush=True)
 
 
-def main():
-    args, cfg, test = parse()
+def main(argv=None):
+    """Run the command line or accept an explicit argument list from Python."""
+    args, cfg, test = parse(argv)
     if args.device.startswith("cuda:"):
         os.environ["CUDA_VISIBLE_DEVICES"] = args.device.split(":")[1]
         args.device = "cuda"
@@ -216,12 +218,7 @@ def main():
 
     seed_everything(cfg.seed)
     data = OfficeHome(args.data, cfg, test)
-    if args.method == "adu":
-        from method.official_adu import run
-    elif args.method == "ovdu":
-        from method.official_ovdu import run
-    else:
-        from method.official_lur import run
+    run = get_method(args.method)
 
     for folder in folders.values():
         folder.mkdir(parents=True, exist_ok=True)

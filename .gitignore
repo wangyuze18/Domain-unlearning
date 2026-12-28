@@ -18,6 +18,4 @@ runs/
 cache/
 tmp/
 /.packages/
-/method/adu/
-/method/ovdu/
 logs/

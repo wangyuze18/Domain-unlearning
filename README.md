@@ -17,8 +17,7 @@ python train.py --method ovdu --forget art clipart --seed 7 --gamma 1
 
 # 两个方法使用同一组已见类和相同的训练图片
 python train.py --method adu  --forget product --gamma 0.5 --shots 4 --output runs
-python train.py --method ovdu --forget product --gamma 0.5 --shots 4 --save-model --output runs
-python train.py --method ovdu --test runs/ovdu/product/n4_seed0/cf0.5/final.pt
+python train.py --method ovdu --forget product --gamma 0.5 --shots 4 --no-save-model --output runs
 
 # 按遗忘域组合汇总，无需模型文件
 python summarize.py outputs > summary.csv
@@ -67,9 +66,8 @@ $$
 每一步用保留图计算临时 ViT 权重 $\theta'$，再用这套权重对遗忘图做前向传播。默认保留内层梯度的计算图，外层 SGD 对原始 ViT 权重更新一次。训练和评估都使用原图重新计算视觉特征。每个 γ 从同一份预训练权重和新的优化器开始。`metrics.history` 分别记录正值 `L_retain`、`L_forget` 以及带符号的 `L_total`。
 
 ```bash
-# 完整二阶 LUR，保存模型后单独复测
-python train.py --method lur --forget art --gamma 0.5 --shots 8 --save-model --output runs/full
-python train.py --method lur --test runs/full/lur/art/n8_seed0/cf0.5/final.pt
+# 完整二阶 LUR，训练后直接评估
+python train.py --method lur --forget art --gamma 0.5 --shots 8 --no-save-model --output runs/full
 
 # 一阶近似，前向仍使用临时 ViT 权重，反向忽略保留梯度对原参数的导数
 python train.py --method lur --forget art --gamma 0.5 --shots 8 --first-order --output runs/fo
@@ -97,28 +95,57 @@ python train.py --method lur --forget art --gamma 0.5 --shots 8 --alpha 0 --outp
 
 对每个参数，记遗忘集和保留集上的经验 Fisher 值为 `F_f` 和 `F_r`。只有 `(F_f - F_r) / (F_f + F_r + 1e-8) > fisher_threshold` 时，掩码才放行该参数的梯度。阈值越高，筛选越严格。例如分数为 0.4 的参数在阈值 0.3 时通过，在 0.5 时被屏蔽。0.3 表示分数门槛，放行的参数比例由实际数据决定。
 
-## 目录
+## 在 Python 中调用
+
+完整训练和评估可以直接调用 [train.main](train.py)。它接受与命令行相同的参数列表。
+
+```python
+from train import main
+
+main(["--method", "ovdu", "--forget", "art", "clipart",
+      "--shots", "1", "--gamma", "0.25", "--no-save-model"])
+```
+
+已有数据加载器的调用方可以从 [method/__init__.py](method/__init__.py) 取得方法入口。
+
+```python
+from method import METHODS, get_method, ovdu
+
+run = get_method("ovdu")
+assert run is METHODS["ovdu"] is ovdu.run
+```
+
+三个入口的签名均为 `run(args, data, state, runs)`。其中 `args` 是运行参数，`data` 是 `OfficeHome` 实例，训练时 `state=None`，复测时传入模型的状态字典。`runs` 逐次提供 `(gamma, folder, loader, metrics)`。每组训练和评估完成后，入口产出 `(gamma, model, predictions, metrics)`。权重写入由 `train.py` 的 `save_model` 选项控制。
+
+## 方法目录
+
+| 注册名 | 入口 | 方法独有的实现 |
+|---|---|---|
+| `adu` | [adu.py](method/adu.py) | [视觉提示和 InstaPG](method/adu/model.py)、[损失和 SGD 调度](method/adu/training.py)、[样本加权评估](method/adu/evaluation.py) |
+| `ovdu` | [ovdu.py](method/ovdu.py) | [CLIP 编码](method/ovdu/model.py)、[Fisher 掩码](method/ovdu/fisher.py)、[TMS 损失和 AdamW 更新](method/ovdu/tms.py) |
+| `lur` | [lur.py](method/lur.py) | [视觉编码器和冻结的文本特征](method/lur/model.py)、[可微内层更新与外层优化](method/lur/training.py) |
+
+三个入口文件均将同名目录设为子模块搜索路径，例如 `from method.ovdu.fisher import fisher_mask`。只在 `method/` 根目录放 `__init__.py`，避免 Python 优先加载同名子包而跳过入口文件。
+
+## 共享代码
 
 - [train.py](train.py) 负责命令行、配置、模型保存和加载。
 - [officehome.py](officehome.py) 准备固定的 12,530 张训练图和 3,058 张测试图，重复图片留在训练侧。
 - [method/data.py](method/data.py) 统一读取 Office-Home、选类、抽样、构建批次和按域整理预测。每批包含 `img`、`label`、`domain`。
 - [method/engine.py](method/engine.py) 统一执行域分组、反向传播、梯度掩码、优化器更新、逐轮调度、损失记录和预测。
-- [method/official_adu.py](method/official_adu.py) 加载作者的 CLIP 视觉提示模块，定义 ADU 损失、SGD 调度和样本加权评估。
-- [method/official_ovdu.py](method/official_ovdu.py) 复用作者的 Fisher 掩码、TMS 损失和已见类与未见类指标，定义 AdamW 更新所用的目标。每个 γ 从同一份初始视觉权重开始。
-- [method/official_lur.py](method/official_lur.py) 加载 CLIP，仅对 ViT 视觉编码器做可微的保留更新和外层优化，复用共享训练循环和 OVDU 分组评估。
+- [method/evaluation.py](method/evaluation.py) 为 OVDU 和 LUR 计算已见类、未见类及全类别的分域指标、调和平均和选择性。
 - [实验分支的历史报告](https://github.com/wangyuze18/Domain-unlearning/tree/experiment/officehome-openclip/results) 单独保存，当前训练无需读取这些报告。
 
 ## 新环境
 
-原实验环境为 Linux、Python 3.12、PyTorch 2.7.1 和 torchvision 0.22.1。先安装与本机 CUDA 匹配的 PyTorch 和 torchvision，再用 [requirements.txt](requirements.txt) 一次安装三种方法的其余依赖。ADU 训练使用 CUDA 和 FP16。下面两个作者仓库提供模型、损失函数、数据读取和指标计算，训练循环由本项目实现。
+原实验环境为 Linux、Python 3.12、PyTorch 2.7.1 和 torchvision 0.22.1。先安装与本机 CUDA 匹配的 PyTorch 和 torchvision，再用 [requirements.txt](requirements.txt) 一次安装三种方法的其余依赖。ADU 训练使用 CUDA 和 FP16。三种方法所需的项目代码均已包含在仓库中，无需额外克隆作者仓库。
+
+如果本地曾将作者仓库克隆到 `method/adu/` 或 `method/ovdu/`，更新前先将旧副本移出 `method/`，保留其中的个人改动。这两个目录现在用于存放本项目的实现。
 
 ```bash
 python -m pip install -r requirements.txt
 
-git clone https://github.com/kodaikawamura/domain-unlearning.git method/adu
-git -C method/adu checkout --detach 50a43db7f37ea1c5902d850a2fd40a3c1dbc0691
-git clone https://github.com/Sumanth181099/ovdu.git method/ovdu
-git -C method/ovdu checkout --detach a720f898740b877ce44bcac4c17a4e20c9524fee
+python -m unittest discover -s tests -v
 
 mkdir -p data weights
 curl -fL -o data/OfficeHome.zip \
@@ -126,7 +153,8 @@ curl -fL -o data/OfficeHome.zip \
 curl -fL -o weights/ViT-B-16.pt \
   https://openaipublic.azureedge.net/clip/models/5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f/ViT-B-16.pt
 python officehome.py data/OfficeHome.zip
-python -m unittest discover -s tests -v
 ```
 
-准备脚本生成 `data/office_home_dg/<域>/{train,val}/<类别>/` 和 `data/manifest.json`。已有相同布局时可直接传 `--data` 指向包含 `office_home_dg` 的目录。作者仓库、数据、权重和运行输出均不纳入 Git。
+准备脚本生成 `data/office_home_dg/<域>/{train,val}/<类别>/` 和 `data/manifest.json`。已有相同布局时可直接传 `--data` 指向包含 `office_home_dg` 的目录。数据、权重和运行输出均不纳入 Git。
+
+算法对照版本为 [ADU 50a43db](https://github.com/kodaikawamura/domain-unlearning/tree/50a43db7f37ea1c5902d850a2fd40a3c1dbc0691) 和 [OVDU a720f89](https://github.com/Sumanth181099/ovdu/tree/a720f898740b877ce44bcac4c17a4e20c9524fee)。
