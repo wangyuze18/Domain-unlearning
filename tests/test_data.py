@@ -136,7 +136,7 @@ class DataTests(unittest.TestCase):
         import torch
         from torch import nn
 
-        from method.lur import VisualLUR, run
+        from method.official_lur import VisualLUR, run
 
         class Vision(nn.Module):
             def __init__(self):
@@ -157,7 +157,7 @@ class DataTests(unittest.TestCase):
         args, _, _ = parse(["--method", "lur", "--device", "cpu"])
         seed_everything(7)
         initial = VisualLUR(Vision(), torch.randn(8, 3), torch.tensor(1.0))
-        with patch("method.lur.trainer.load_clip", side_effect=lambda *args: deepcopy(initial)):
+        with patch("method.official_lur.load_clip", side_effect=lambda *args: deepcopy(initial)):
             _, trained = list(run(args, data, None, runs([0.5, 1.0])))
             _, model, pred, metrics = trained
             self.assertEqual(metrics["editable"], "visual")

@@ -105,7 +105,7 @@ python train.py --method lur --forget art --gamma 0.5 --shots 8 --alpha 0 --outp
 - [method/engine.py](method/engine.py) 统一执行域分组、反向传播、梯度掩码、优化器更新、逐轮调度、损失记录和预测。
 - [method/official_adu.py](method/official_adu.py) 加载作者的 CLIP 视觉提示模块，定义 ADU 损失、SGD 调度和样本加权评估。
 - [method/official_ovdu.py](method/official_ovdu.py) 复用作者的 Fisher 掩码、TMS 损失和已见类与未见类指标，定义 AdamW 更新所用的目标。每个 γ 从同一份初始视觉权重开始。
-- [method/lur/](method/lur/) 包含 LUR 的独立实现。[model.py](method/lur/model.py) 加载 CLIP 并只开放 ViT 权重，[loss.py](method/lur/loss.py) 计算可微的保留更新和遗忘损失，[trainer.py](method/lur/trainer.py) 接入共享训练循环和 OVDU 分组评估。
+- [method/official_lur.py](method/official_lur.py) 加载 CLIP，仅对 ViT 视觉编码器做可微的保留更新和外层优化，复用共享训练循环和 OVDU 分组评估。
 - [实验分支的历史报告](https://github.com/wangyuze18/Domain-unlearning/tree/experiment/officehome-openclip/results) 单独保存，当前训练无需读取这些报告。
 
 ## 新环境

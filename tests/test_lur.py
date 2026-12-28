@@ -15,7 +15,7 @@ if find_spec("torch"):
     import torch
     import torch.nn.functional as F
 
-    from method.lur import VisualLUR, load_clip, lur_loss, train_lur
+    from method.official_lur import VisualLUR, load_clip, lur_loss, train_lur
 
 
 class LURConfigTests(unittest.TestCase):

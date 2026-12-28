@@ -221,7 +221,7 @@ def main():
     elif args.method == "ovdu":
         from method.official_ovdu import run
     else:
-        from method.lur import run
+        from method.official_lur import run
 
     for folder in folders.values():
         folder.mkdir(parents=True, exist_ok=True)
