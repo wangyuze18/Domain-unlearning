@@ -1,6 +1,5 @@
-forget: art
-seed: 0
-class_seed: 0
+forget: [art]  # Jointly forget 1–3 domains, e.g. [art, clipart]
+# seed defaults to config/global.yaml
 gamma: [0.25, 0.5, 0.75, 1.0]
 shots: 8  # 1, 4, 8
 num_workers: 4
@@ -9,7 +8,10 @@ save_model: false
 # OVDU Appendix A.2, search grids
 lambda_pref: 0.5  # 0.5, 1, 2, 5
 m_confuse: 0.3  # 0.3, 0.5, 0.75
-fisher_threshold: null  # Author's per-domain choice, or 0.15, 0.3, 0.5, 0.7
+# null 按域选阈值。单独遗忘 real_world 用 0.15，其他单域用 0.3。
+# 多域共用一张 Fisher 掩码，本项目默认用 0.3。
+# 可手动设为 0.15、0.3、0.5 或 0.7。阈值越高，梯度筛选越严格。
+fisher_threshold: null
 
 # OVDU Appendix A.2, fixed
 epochs: 10

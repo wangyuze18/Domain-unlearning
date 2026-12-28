@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import yaml
 
-from officehome import DOMAINS, parse_name, split_rows
+from officehome import DOMAINS, default_seed, parse_name, split_rows
 from summarize import rows, scores
 from train import output_folders, parse, save_run
 
@@ -25,22 +25,35 @@ class ProtocolTests(unittest.TestCase):
             for i in range(6)
         ]
         data.append({"d": 2, "y": 18, "hash": "0/0/1"})
-        split_rows(data, 2026, 0.2)
+        split_rows(data, default_seed(), 0.2)
         train, test = ([r for r in data if r["test"] == flag] for flag in (False, True))
         self.assertTrue({r["hash"] for r in train}.isdisjoint(r["hash"] for r in test))
         for part in (train, test):
             self.assertEqual(len({(r["d"], r["y"]) for r in part}), 260)
+        original = [r["test"] for r in data]
+        split_rows(data, 11, 0.2)
+        self.assertNotEqual(original, [r["test"] for r in data])
+        split_rows(data, default_seed(), 0.2)
+        self.assertEqual(original, [r["test"] for r in data])
 
     def test_official_defaults(self):
         _, adu, test = parse(["--method", "adu"])
         self.assertEqual((adu.epochs, adu.shots, adu.batch_size, test.batch_size), (50, 8, 64, 64))
         self.assertEqual((adu.lr, adu.domainloss_weight, adu.mmd_weight), (0.0025, 30, 10))
+        self.assertEqual(
+            (adu.momentum, adu.weight_decay, adu.warmup_epochs, adu.warmup_lr),
+            (0.9, 5e-4, 1, 1e-5),
+        )
         args, ovdu, test = parse(["--method", "ovdu"])
         self.assertEqual((ovdu.epochs, ovdu.shots, ovdu.lr, test.batch_size), (10, 8, 1e-5, 64))
         self.assertEqual(
             (ovdu.lambda_pref, ovdu.m_confuse, ovdu.fisher_threshold), (0.5, 0.3, None)
         )
-        self.assertEqual((adu.gamma, adu.class_seed), (ovdu.gamma, ovdu.class_seed))
+        self.assertEqual((default_seed(), adu.seed, ovdu.seed), (0, 0, 0))
+        self.assertEqual(adu.gamma, ovdu.gamma)
+        for cfg in (adu, ovdu):
+            self.assertEqual(cfg.forget, ["art"])
+            self.assertNotIn("class_seed", vars(cfg))
         self.assertEqual(list(output_folders(args, ovdu)), [0.25, 0.5, 0.75, 1.0])
         self.assertFalse(adu.save_model or ovdu.save_model)
 
@@ -79,6 +92,10 @@ class ProtocolTests(unittest.TestCase):
                 ("adu", "mmd_weight: 0.5"),
                 ("adu", "lr: 0.01"),
                 ("adu", "epochs: 10"),
+                ("adu", "momentum: 0.5"),
+                ("adu", "weight_decay: 0.01"),
+                ("adu", "warmup_epochs: 2"),
+                ("adu", "warmup_lr: 0.001"),
                 ("ovdu", "batch_size: 32"),
                 ("ovdu", "lambda_pref: 3"),
                 ("ovdu", "m_confuse: 0.1"),
@@ -92,6 +109,47 @@ class ProtocolTests(unittest.TestCase):
                 ):
                     parse(["--method", method, "--config", str(path)])
 
+    def test_global_seed_and_joint_domains(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.yaml"
+            for method in ("adu", "ovdu"):
+                base = ["--method", method, "--config", str(path)]
+                path.write_text("forget: [real_world, art]\nseed: 19\n")
+                args, cfg, _ = parse(base)
+                self.assertEqual((cfg.forget, cfg.seed), (["art", "real_world"], 19))
+                self.assertEqual(
+                    output_folders(args, cfg)[1],
+                    Path("outputs") / method / "art+real_world" / "n8_seed19" / "cf1",
+                )
+                _, cfg, _ = parse(base + ["--forget", "product", "clipart", "--seed", "0"])
+                self.assertEqual((cfg.forget, cfg.seed), (["clipart", "product"], 0))
+                path.write_text("forget: clipart\n")
+                args, cfg, _ = parse(base)
+                self.assertEqual(cfg.forget, ["clipart"])
+                self.assertEqual(output_folders(args, cfg)[1].parents[1].name, "clipart")
+
+    def test_invalid_yaml_domains_and_seeds(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.yaml"
+            for setting in (
+                "forget: []",
+                "forget: null",
+                "forget: [art, photo]",
+                "forget: [art, art]",
+                "forget: [art, clipart, product, real_world]",
+                "seed: true",
+                "seed: -1",
+                "seed: 4294967296",
+                "class_seed: 5",
+            ):
+                path.write_text(setting)
+                with (
+                    self.subTest(setting=setting),
+                    redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit),
+                ):
+                    parse(["--method", "ovdu", "--config", str(path)])
+
     def test_adu_class_fractions(self):
         args, cfg, _ = parse(
             [
@@ -100,13 +158,13 @@ class ProtocolTests(unittest.TestCase):
                 "--class-fraction",
                 "0.25",
                 "0.5",
-                "--class-seed",
+                "--seed",
                 "7",
                 "--shots",
                 "2",
             ]
         )
-        self.assertEqual((cfg.class_seed, cfg.shots), (7, 2))
+        self.assertEqual((cfg.seed, cfg.shots), (7, 2))
         self.assertEqual([p.name for p in output_folders(args, cfg).values()], ["cf0.25", "cf0.5"])
 
     def test_no_save_and_summary(self):
@@ -126,10 +184,32 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(next(rows(Path(tmp)))[-3:], [50, 50, 50])
         self.assertEqual(scores(dict(zip(DOMAINS, [100, 0, 0, 0])), "art"), (100, 0, 0))
 
+    def test_joint_summary_and_legacy_report(self):
+        accuracy = dict(zip(DOMAINS, [0, 50, 50, 100]))
+        with TemporaryDirectory() as tmp:
+            args, cfg, _ = parse(
+                ["--method", "ovdu", "--output", tmp, "--forget", "clipart", "art", "--gamma", "1"]
+            )
+            folder = output_folders(args, cfg)[1]
+            folder.mkdir(parents=True)
+            report = {"method": args.method, "train": vars(cfg), "accuracy": accuracy}
+            path = folder / "metrics.json"
+            path.write_text(json.dumps(report))
+            row = next(rows(Path(tmp)))
+            self.assertEqual(row[1], "art+clipart")
+            self.assertEqual(row[-3:], [25, 75, 75])
+            report["train"]["forget"] = "art"
+            path.write_text(json.dumps(report))
+            row = next(rows(Path(tmp)))
+            self.assertEqual(row[1], "art")
+            self.assertEqual(row[-3:], list(scores(accuracy, "art")))
+
     def test_reject_invalid_runs(self):
         for extra in (
             ["--method", "joint"],
             ["--method", "adu", "--shots", "-1"],
+            ["--method", "adu", "--forget", "art", "art"],
+            ["--method", "ovdu", "--forget", *DOMAINS],
             ["--method", "ovdu", "--shots", "2"],
             ["--method", "adu", "--gamma", "0.3"],
             ["--method", "adu", "--gamma", "0.5", "0.5"],

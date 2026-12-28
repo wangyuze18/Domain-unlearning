@@ -1,0 +1,211 @@
+"""Check the LUR update independently of CLIP weights, CUDA and Office-Home."""
+
+import io
+import unittest
+from contextlib import redirect_stderr
+from copy import deepcopy
+from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from train import parse
+
+if find_spec("torch"):
+    import torch
+    import torch.nn.functional as F
+
+    from method.lur import VisualLUR, load_clip, lur_loss, train_lur
+
+
+class LURConfigTests(unittest.TestCase):
+    def test_defaults_and_overrides(self):
+        _, cfg, _ = parse(["--method", "lur"])
+        self.assertFalse(cfg.first_order)
+        self.assertGreater(cfg.alpha, 0)
+        self.assertEqual(cfg.lambda_f, 1)
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "train.yaml"
+            config.write_text("alpha: 0.01\nlr: 0.02\nepochs: 2\n")
+            _, cfg, _ = parse(
+                [
+                    "--method",
+                    "lur",
+                    "--config",
+                    str(config),
+                    "--alpha",
+                    "0",
+                    "--lambda-f",
+                    "0.4",
+                    "--first-order",
+                    "--forget",
+                    "product",
+                    "art",
+                ]
+            )
+        self.assertEqual((cfg.alpha, cfg.lambda_f, cfg.lr, cfg.epochs), (0, 0.4, 0.02, 2))
+        self.assertEqual(cfg.forget, ["art", "product"])
+        self.assertTrue(cfg.first_order)
+
+    def test_invalid_options(self):
+        for args in (
+            ["lur", "--alpha", "-1"],
+            ["lur", "--lambda-f", "nan"],
+            ["lur", "--shots", "0"],
+            ["adu", "--first-order"],
+            ["ovdu", "--alpha", "0.1"],
+        ):
+            with (
+                self.subTest(args=args),
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse(["--method", *args])
+
+
+@unittest.skipUnless(find_spec("torch"), "requires PyTorch")
+class LURTests(unittest.TestCase):
+    def setUp(self):
+        rng = torch.Generator().manual_seed(11)
+
+        def sample(*shape):
+            return torch.randn(*shape, generator=rng, dtype=torch.float64)
+
+        visual = torch.nn.Sequential(
+            torch.nn.Linear(4, 5), torch.nn.Tanh(), torch.nn.Linear(5, 3)
+        ).double()
+        with torch.no_grad():
+            for param in visual.parameters():
+                param.copy_(sample(*param.shape))
+        self.model = VisualLUR(visual, F.normalize(sample(5, 3)), torch.tensor(2.5))
+        self.params = tuple(self.model.visual.parameters())
+        self.direction = [sample(*p.shape) for p in self.params]
+        self.x = sample(8, 4)
+        self.y = torch.tensor([2, 0, 1, 2, 1, 0, 1, 2])
+        self.domains = torch.tensor([0, 1, 0, 2, 2, 3, 3, 3])
+        self.forget = (self.domains == 0) | (self.domains == 2)
+        self.alpha, self.weight = 0.23, 0.7
+
+    def objective(self, first_order=False):
+        return lur_loss(
+            self.model,
+            self.x,
+            self.y,
+            self.domains,
+            self.forget,
+            alpha=self.alpha,
+            lambda_f=self.weight,
+            first_order=first_order,
+        )["L_total"]
+
+    def test_second_order_matches_finite_difference(self):
+        start = [p.detach().clone() for p in self.params]
+        loss = self.objective()
+        for p, original in zip(self.params, start):
+            self.assertIsNone(p.grad)
+            torch.testing.assert_close(p, original, rtol=0, atol=0)
+        full = torch.autograd.grad(loss, self.params)
+        approximate = self.objective(first_order=True)
+        torch.testing.assert_close(loss, approximate)
+        first = torch.autograd.grad(approximate, self.params)
+        self.assertGreater((full[0] - first[0]).norm().item(), 1e-5)
+
+        # Perturb the entire visual tower, recomputing its virtual update each time.
+        h = 1e-5
+        vals = []
+        for sign in (1, -1):
+            with torch.no_grad():
+                for p, original, direction in zip(self.params, start, self.direction):
+                    p.copy_(original + sign * h * direction)
+            vals.append(self.objective().detach())
+        actual = sum((g * d).sum() for g, d in zip(full, self.direction))
+        torch.testing.assert_close(actual, (vals[0] - vals[1]) / (2 * h), atol=1e-8, rtol=1e-6)
+
+    def test_zero_step_is_domain_balanced_neggrad_plus(self):
+        self.alpha = 0
+        logits = self.model(self.x)
+        ce = [
+            F.cross_entropy(logits[self.domains == d], self.y[self.domains == d]) for d in range(4)
+        ]
+        expected = (ce[1] + ce[3]) / 2 - self.weight * (ce[0] + ce[2]) / 2
+        actual = self.objective()
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, self.params),
+            torch.autograd.grad(expected, self.params),
+        )
+
+    def test_first_order_uses_the_virtual_visual_encoder(self):
+        def ce(model, domain):
+            side = self.domains == domain
+            return F.cross_entropy(model(self.x[side]), self.y[side])
+
+        retain = (ce(self.model, 1) + ce(self.model, 3)) / 2
+        g_r = torch.autograd.grad(retain, self.params)
+        virtual = deepcopy(self.model)
+        with torch.no_grad():
+            for p, grad in zip(virtual.visual.parameters(), g_r):
+                p.add_(grad, alpha=-self.alpha)
+        forget = (ce(virtual, 0) + ce(virtual, 2)) / 2
+        g_f = torch.autograd.grad(forget, tuple(virtual.visual.parameters()))
+        actual = self.objective(first_order=True)
+        torch.testing.assert_close(actual, retain - self.weight * forget)
+        for grad, r, f in zip(torch.autograd.grad(actual, self.params), g_r, g_f):
+            torch.testing.assert_close(grad, r - self.weight * f)
+
+    def test_one_outer_update_on_original_visual_encoder(self):
+        _, cfg, _ = parse(["--method", "lur", "--forget", "art", "product"])
+        cfg.alpha, cfg.lambda_f, cfg.epochs = self.alpha, self.weight, 1
+        grads = torch.autograd.grad(self.objective(), self.params)
+        expected = [p.detach() - cfg.lr * g for p, g in zip(self.params, grads)]
+        text = self.model.text.clone()
+        scale = self.model.scale.clone()
+        batch = {"img": self.x, "label": self.y, "domain": self.domains}
+        history = train_lur(self.model, [batch], cfg, "cpu")
+        self.assertEqual(history[0]["steps"], 1)
+        for p, target in zip(self.params, expected):
+            torch.testing.assert_close(p, target)
+        torch.testing.assert_close(self.model.text, text)
+        torch.testing.assert_close(self.model.scale, scale)
+
+    @unittest.skipUnless(find_spec("open_clip"), "requires OpenCLIP")
+    def test_only_vit_changes_with_second_order_attention(self):
+        import open_clip
+
+        torch.manual_seed(8)
+        clip = open_clip.CLIP(
+            embed_dim=12,
+            vision_cfg={
+                "image_size": 16,
+                "patch_size": 4,
+                "width": 32,
+                "head_width": 16,
+                "layers": 2,
+            },
+            text_cfg={"context_length": 6, "vocab_size": 32, "width": 16, "heads": 2, "layers": 1},
+            quick_gelu=True,
+        )
+        images = torch.randn(8, 3, 16, 16)
+        tokens = torch.randint(0, 32, (3, 6))
+        with (
+            patch.object(open_clip, "load_openai_model", return_value=clip),
+            patch.object(open_clip, "get_tokenizer", return_value=lambda names: tokens),
+        ):
+            model = load_clip(None, ["chair", "cat", "dog"], "cpu")
+        with torch.no_grad():
+            torch.testing.assert_close(model(images), clip.get_logits(images, tokens)[0])
+        before = {k: p.detach().clone() for k, p in clip.named_parameters()}
+        _, cfg, _ = parse(["--method", "lur", "--forget", "art", "product"])
+        cfg.epochs = 1
+        batch = {"img": images, "label": self.y, "domain": self.domains}
+        train_lur(model, [batch], cfg, "cpu")
+        for name, p in clip.named_parameters():
+            with self.subTest(name=name):
+                if name.startswith("visual."):
+                    self.assertTrue(p.requires_grad)
+                    self.assertTrue(torch.isfinite(p.grad).all())
+                    self.assertFalse(torch.equal(p, before[name]))
+                else:
+                    self.assertFalse(p.requires_grad)
+                    self.assertIsNone(p.grad)
+                    torch.testing.assert_close(p, before[name], rtol=0, atol=0)

@@ -1,4 +1,4 @@
-"""Build the Office-Home train/val tree shared by ADU and OVDU."""
+"""Build the Office-Home train/val tree shared by all training methods."""
 
 import argparse
 import hashlib
@@ -8,9 +8,34 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+CONFIG = Path(__file__).resolve().parent / "config"
 DOMAINS = ("art", "clipart", "product", "real_world")
 OFFICE_SHA256 = "4b3ee939c181e508109064c484d59bcff0386bdf15960e8d11305ee5c4bb81ff"
 CLIP_SHA256 = "5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f"
+
+
+def default_seed():
+    import yaml
+
+    return yaml.safe_load((CONFIG / "global.yaml").read_text(encoding="utf-8"))["seed"]
+
+
+def validate_seed(seed):
+    # NumPy's global RNG requires an unsigned 32-bit seed.
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        raise ValueError("seed must be an integer between 0 and 4294967295")
+
+
+def forget_domains(value):
+    """Accept old single-domain settings and give each joint run a stable order."""
+    domains = [value] if isinstance(value, str) else value
+    if not isinstance(domains, list) or not domains or any(d not in DOMAINS for d in domains):
+        raise ValueError(f"forget must specify one or more domains from {DOMAINS}")
+    if len(set(domains)) != len(domains):
+        raise ValueError("duplicate forget domains")
+    if len(domains) == len(DOMAINS):
+        raise ValueError("at least one domain must be retained")
+    return [d for d in DOMAINS if d in domains]
 
 
 def sha256(path):
@@ -66,7 +91,10 @@ def split_rows(rows, seed, test_fraction):
     return rows
 
 
-def prepare(archive, root, seed=2026, fraction=0.2):
+def prepare(archive, root, seed=None, fraction=0.2):
+    if seed is None:
+        seed = default_seed()
+    validate_seed(seed)
     if sha256(archive) != OFFICE_SHA256:
         raise ValueError("Expected OfficeHomeDataset_10072016.zip")
     images = root / "office_home_dg"
@@ -85,20 +113,24 @@ def prepare(archive, root, seed=2026, fraction=0.2):
             for (d, cls), name in pairs
         ]
         split_rows(rows, seed, fraction)
-        files = set()
+        files = {}
         for row in rows:
             split = "val" if row["test"] else "train"
             name = Path(row["name"].replace("\\", "/")).name
             path = images / DOMAINS[row["d"]] / split / classes[row["y"]] / name
             if path in files:
                 raise ValueError(f"Duplicate output path {path}")
-            files.add(path)
+            files[path] = row
+        # Refuse to mix two splits before writing any images into an existing tree.
+        if set(images.rglob("*.jpg")).difference(files):
+            raise ValueError(f"Unexpected images under {images}. Use a new --out for a new split.")
+        for path, row in files.items():
             if not path.exists():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(z.read(row["name"]))
             elif sha256(path) != row["hash"]:
                 raise ValueError(f"Unexpected existing image {path}")
-    if files != set(images.rglob("*.jpg")):
+    if set(files) != set(images.rglob("*.jpg")):
         raise ValueError(f"Unexpected images under {images}. Check the split.")
     atomic_json(
         root / "manifest.json",
@@ -118,5 +150,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("archive", type=Path)
     p.add_argument("--out", type=Path, default=Path("data"))
+    p.add_argument("--seed", type=int, help="split seed (default from config/global.yaml)")
     args = p.parse_args()
-    prepare(args.archive, args.out)
+    prepare(args.archive, args.out, seed=args.seed)

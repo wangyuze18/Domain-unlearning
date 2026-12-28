@@ -1,5 +1,9 @@
-"""The same Office-Home training and evaluation batches for ADU and OVDU."""
+"""Shared Office-Home training and evaluation batches."""
 
+import json
+import random
+import warnings
+from collections import defaultdict
 from itertools import cycle
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,8 +14,23 @@ from open_clip import image_transform
 from torch.utils.data import BatchSampler, DataLoader, SubsetRandomSampler
 
 from method.ovdu.OVDU.dataloaders import officehome
-from method.ovdu.OVDU.dataloaders.data_loading import ImagePathDataset, build_support
+from method.ovdu.OVDU.dataloaders.data_loading import ImagePathDataset
 from officehome import DOMAINS
+
+
+def sample_support(train, shots, seed):
+    """Sample once in fixed domain order, independent of the forget set and gamma."""
+    rng = random.Random(seed)
+    support = {}
+    for domain in DOMAINS:
+        groups = defaultdict(list)
+        for path, label in train[domain]:
+            groups[label].append((path, label))
+        support[domain] = []
+        for group in groups.values():
+            rng.shuffle(group)
+            support[domain].extend(group[:shots])
+    return support
 
 
 class DomainImages(ImagePathDataset):
@@ -43,26 +62,41 @@ class PairedBatches:
 class OfficeHome:
     def __init__(self, root, cfg, test):
         self.root = (root / "office_home_dg").resolve()
-        self.train, self.val, self.classnames, _ = officehome.load(
-            SimpleNamespace(data_root=self.root)
-        )
+        manifest = root / "manifest.json"
+        self.split_seed = None
+        if manifest.is_file():
+            self.split_seed = json.loads(manifest.read_text(encoding="utf-8")).get("seed")
+            if self.split_seed is not None and self.split_seed != cfg.seed:
+                warnings.warn(
+                    f"Using existing data split (seed {self.split_seed}) with run seed {cfg.seed}. "
+                    "To change the split, run officehome.py with --seed and a new --out."
+                )
+        train, self.val, self.classnames, _ = officehome.load(SimpleNamespace(data_root=self.root))
         self.cfg = cfg
-        self.others = [d for d in DOMAINS if d != cfg.forget]
+        self.others = [d for d in DOMAINS if d not in cfg.forget]
+        self.support = sample_support(train, cfg.shots, cfg.seed)
+        self.class_order = list(range(len(self.classnames)))
+        # Only checkpoints from before the global seed setting have class_seed.
+        random.Random(getattr(cfg, "class_seed", cfg.seed)).shuffle(self.class_order)
         self.transform = image_transform(224, is_train=False)
         rows = [row for d in DOMAINS for row in self.val[d]]
         self.test_loader = DataLoader(
             DomainImages(self.root, rows, self.transform),
             batch_size=test.batch_size,
+            generator=torch.Generator().manual_seed(cfg.seed),
             num_workers=test.num_workers,
             pin_memory=True,
         )
 
     def training(self, gamma):
         cfg = self.cfg
-        forget, retain, seen, heldout = build_support(
-            self.train, cfg.forget, self.others, cfg.shots, gamma, cfg.class_seed
-        )
-        rng = torch.Generator().manual_seed(cfg.class_seed)
+        n_seen = max(1, round(len(self.class_order) * gamma))
+        seen = set(self.class_order[:n_seen])
+        forget, retain = [], []
+        for domain, samples in self.support.items():
+            side = forget if domain in cfg.forget else retain
+            side.extend(sample for sample in samples if sample[1] in seen)
+        rng = torch.Generator().manual_seed(cfg.seed)
         loader = DataLoader(
             DomainImages(self.root, forget + retain, self.transform),
             batch_sampler=PairedBatches(len(forget), len(retain), cfg.batch_size, rng),
@@ -71,8 +105,9 @@ class OfficeHome:
             pin_memory=True,
         )
         return loader, {
-            "seen": seen,
-            "heldout": heldout,
+            "seen": sorted(seen),
+            "heldout": sorted(self.class_order[n_seen:]),
+            "split_seed": self.split_seed,
             "n_forget": len(forget),
             "n_retain": len(retain),
         }

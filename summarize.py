@@ -7,10 +7,13 @@ import sys
 from pathlib import Path
 from statistics import mean
 
+from officehome import forget_domains
+
 
 def scores(accuracy, forget):
-    f = accuracy[forget]
-    r = mean(v for d, v in accuracy.items() if d != forget)
+    domains = forget_domains(forget)
+    f = mean(accuracy[d] for d in domains)
+    r = mean(v for d, v in accuracy.items() if d not in domains)
     e = 100 - f
     return f, r, 2 * e * r / (e + r) if e + r else 0.0
 
@@ -21,7 +24,7 @@ def rows(root):
         cfg = report["train"]
         yield [
             report["method"],
-            cfg["forget"],
+            "+".join(forget_domains(cfg["forget"])),
             cfg["shots"],
             cfg["seed"],
             cfg.get("gamma", [1])[0],

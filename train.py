@@ -1,20 +1,34 @@
-"""Train or evaluate ADU and OVDU on Office-Home."""
+"""Train or evaluate ADU, OVDU and LUR on Office-Home."""
 
 import argparse
+import math
 import os
+import random
 from pathlib import Path
 
 import numpy as np
 import yaml
 
-from officehome import CLIP_SHA256, DOMAINS, atomic_json, sha256
+from officehome import (
+    CLIP_SHA256,
+    CONFIG,
+    DOMAINS,
+    atomic_json,
+    default_seed,
+    forget_domains,
+    sha256,
+    validate_seed,
+)
 
-CONFIG = Path(__file__).resolve().parent / "config"
 FRACTIONS = (0.25, 0.5, 0.75, 1.0)
 PAPER_SETTINGS = {
     "adu": {
         "epochs": (50,),
         "lr": (0.0025,),
+        "momentum": (0.9,),
+        "weight_decay": (0.0005,),
+        "warmup_epochs": (1,),
+        "warmup_lr": (1e-5,),
         "batch_size": (64,),
         "domainloss_weight": (30,),
         "mmd_weight": (10,),
@@ -37,23 +51,38 @@ def read_config(path):
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
+def seed_everything(seed):
+    import torch
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)  # Seeds CPU and all CUDA devices.
+
+
 def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--method", required=True, choices=("adu", "ovdu"))
+    p.add_argument("--method", required=True, choices=("adu", "ovdu", "lur"))
     p.add_argument("--config", type=Path, help="override values in the method's train.yaml")
     p.add_argument("--test-config", type=Path, help="replace the method's test.yaml")
     p.add_argument("--test", type=Path, metavar="FINAL.PT", help="evaluate without training")
     p.add_argument("--data", type=Path, default=Path("data"))
     p.add_argument("--weights", type=Path, default=Path("weights/ViT-B-16.pt"))
     p.add_argument("--output", type=Path)
-    p.add_argument("--device", default="cuda", help="cuda, cuda:0, cuda:1 or cpu (OVDU)")
+    p.add_argument("--device", default="cuda", help="cuda, cuda:0, cuda:1 or cpu (OVDU/LUR)")
     group = p.add_argument_group("training overrides", argument_default=argparse.SUPPRESS)
-    group.add_argument("--forget", choices=DOMAINS)
+    group.add_argument("--forget", nargs="+", choices=DOMAINS, help="domains to forget jointly")
     group.add_argument("--shots", type=int, help="images per domain and seen class")
-    group.add_argument("--seed", type=int)
-    group.add_argument("--class-seed", type=int)
+    group.add_argument("--seed", type=int, help="global seed (default from config/global.yaml)")
     group.add_argument("--gamma", "--class-fraction", type=float, nargs="+", choices=FRACTIONS)
     group.add_argument("--save-model", action=argparse.BooleanOptionalAction)
+    lur = p.add_argument_group("LUR overrides", argument_default=argparse.SUPPRESS)
+    lur.add_argument("--alpha", type=float, help="virtual retain step size (0 for NegGrad+)")
+    lur.add_argument("--lambda-f", type=float, help="weight of the forget cross-entropy")
+    lur.add_argument(
+        "--first-order",
+        action=argparse.BooleanOptionalAction,
+        help="stop gradients through the inner gradient (default: full LUR)",
+    )
     args = p.parse_args(argv)
     root = CONFIG / args.method
     test = argparse.Namespace(**read_config(args.test_config or root / "test.yaml"))
@@ -61,7 +90,10 @@ def parse(argv=None):
         test.num_workers = 4
     if test.batch_size < 1 or not isinstance(test.save_predictions, bool):
         p.error("invalid batch_size or save_predictions in test configuration")
-    keys = ("forget", "shots", "seed", "class_seed", "gamma", "save_model")
+    lur_keys = ("alpha", "lambda_f", "first_order")
+    if args.method != "lur" and any(k in vars(args) for k in lur_keys):
+        p.error("--alpha, --lambda-f and --first-order require --method lur")
+    keys = ("forget", "shots", "seed", "gamma", "save_model", *lur_keys)
     overrides = {k: vars(args)[k] for k in keys if k in vars(args)}
     if args.test:
         if overrides or args.config:
@@ -70,24 +102,38 @@ def parse(argv=None):
             p.error(f"No checkpoint at {args.test}. Train with --save-model first.")
         return args, None, test
 
-    settings = read_config(root / "train.yaml")
-    if args.config:
-        custom = read_config(args.config)
-        if not isinstance(custom, dict) or custom.keys() - settings.keys():
-            p.error("expected a mapping of known training settings")
-        settings.update(custom)
+    settings = {"seed": default_seed(), **read_config(root / "train.yaml")}
+    custom = read_config(args.config) if args.config else {}
+    if not isinstance(custom, dict):
+        p.error("expected a mapping of training settings")
+    if "class_seed" in settings or "class_seed" in custom:
+        p.error("replace class_seed with seed, which now controls all sampling and training")
+    if unknown := custom.keys() - settings.keys():
+        p.error(f"unknown training settings: {', '.join(map(str, unknown))}")
+    settings.update(custom)
     settings.update(overrides)
-    for key, choices in PAPER_SETTINGS[args.method].items():
+    for key, choices in PAPER_SETTINGS.get(args.method, {}).items():
         if isinstance(settings[key], bool) or settings[key] not in choices:
             p.error(f"{args.method} {key} must be one of {choices}")
     cfg = argparse.Namespace(**settings)
-    if any(
-        type(settings[k]) is not int
-        for k in ("shots", "epochs", "batch_size", "num_workers", "seed", "class_seed")
-    ):
-        p.error("shots, epochs, batch size, number of workers and seeds must be integers")
-    if cfg.forget not in DOMAINS or cfg.batch_size < 1 or cfg.num_workers < 0:
-        p.error("invalid domain, batch size or number of workers")
+    try:
+        validate_seed(cfg.seed)
+        cfg.forget = forget_domains(cfg.forget)
+    except ValueError as exc:
+        p.error(str(exc))
+    if any(type(settings[k]) is not int for k in ("shots", "epochs", "batch_size", "num_workers")):
+        p.error("shots, epochs, batch size and number of workers must be integers")
+    if min(cfg.shots, cfg.epochs, cfg.batch_size) < 1 or cfg.num_workers < 0:
+        p.error("shots, epochs and batch size must be positive, workers nonnegative")
+    if args.method == "lur":
+        for key in ("lr", "alpha", "lambda_f", "momentum"):
+            value = settings[key]
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                p.error(f"lur {key} must be a finite nonnegative number")
+        if cfg.lr == 0 or cfg.momentum >= 1:
+            p.error("lur requires lr > 0 and 0 <= momentum < 1")
+        if not isinstance(cfg.first_order, bool):
+            p.error("lur first_order must be a boolean")
     if not isinstance(cfg.save_model, bool):
         p.error("save_model must be a boolean")
     if (
@@ -105,7 +151,10 @@ def output_folders(args, cfg):
     if args.test:
         return {cfg.gamma[0]: args.output or args.test.parent / "test"}
     base = (
-        (args.output or Path("outputs")) / args.method / cfg.forget / f"n{cfg.shots}_seed{cfg.seed}"
+        (args.output or Path("outputs"))
+        / args.method
+        / "+".join(cfg.forget)
+        / f"n{cfg.shots}_seed{cfg.seed}"
     )
     return {g: base / f"cf{g:g}" for g in cfg.gamma}
 
@@ -154,6 +203,7 @@ def main():
         if saved["method"] != args.method:
             raise ValueError("Checkpoint and --method disagree")
         cfg = argparse.Namespace(**saved["train"])
+        cfg.forget = forget_domains(cfg.forget)
         state = saved["state_dict"]
         if args.method == "adu" and "text" not in state:
             raise ValueError("This ADU checkpoint predates the fixed text template. Retrain ADU.")
@@ -164,16 +214,25 @@ def main():
             raise FileExistsError(f"{folder} is not empty. Select a different --output.")
     from method.data import OfficeHome
 
+    seed_everything(cfg.seed)
     data = OfficeHome(args.data, cfg, test)
     if args.method == "adu":
         from method.official_adu import run
-    else:
+    elif args.method == "ovdu":
         from method.official_ovdu import run
+    else:
+        from method.lur import run
 
     for folder in folders.values():
         folder.mkdir(parents=True, exist_ok=True)
-    runs = ((g, folder, *data.training(g)) for g, folder in folders.items())
-    for gamma, model, predictions, metrics in run(args, data, state, runs):
+
+    def runs():
+        # A fraction run alone must start with the same RNG state as in a sweep.
+        for gamma, folder in folders.items():
+            seed_everything(cfg.seed)
+            yield gamma, folder, *data.training(gamma)
+
+    for gamma, model, predictions, metrics in run(args, data, state, runs()):
         single = argparse.Namespace(**(vars(cfg) | {"gamma": [gamma]}))
         save_run(folders[gamma], args, single, test, model, predictions, metrics)
 
