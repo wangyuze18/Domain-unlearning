@@ -23,7 +23,7 @@ class VisualLUR(nn.Module):
 def load_clip(weights, classnames, device):
     import open_clip
 
-    # Read the verified OpenAI archive directly, avoiding a second in-memory file buffer.
+    # Read the OpenAI archive directly, avoiding a second in-memory file buffer.
     clip = open_clip.load_openai_model(str(weights), device=device, precision="fp32")
     clip.eval().requires_grad_(False)
     tokenizer = open_clip.get_tokenizer("ViT-B-16-quickgelu")

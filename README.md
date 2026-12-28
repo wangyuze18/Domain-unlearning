@@ -130,7 +130,7 @@ assert run is METHODS["ovdu"] is ovdu.run
 ## 共享代码
 
 - [train.py](train.py) 负责命令行、配置、模型保存和加载。
-- [officehome.py](officehome.py) 准备固定的 12,530 张训练图和 3,058 张测试图，重复图片留在训练侧。
+- [officehome.py](officehome.py) 按域和类别划分数据。标准 Office-Home 数据集有 12,530 张训练图和 3,058 张测试图。脚本只对文件大小相同的图片比较内容，完全重复的图片都留在训练侧。
 - [method/data.py](method/data.py) 统一读取 Office-Home、选类、抽样、构建批次和按域整理预测。每批包含 `img`、`label`、`domain`。
 - [method/engine.py](method/engine.py) 统一执行域分组、反向传播、梯度掩码、优化器更新、逐轮调度、损失记录和预测。
 - [method/evaluation.py](method/evaluation.py) 为 OVDU 和 LUR 计算已见类、未见类及全类别的分域指标、调和平均和选择性。
@@ -155,6 +155,8 @@ curl -fL -o weights/ViT-B-16.pt \
 python officehome.py data/OfficeHome.zip
 ```
 
-准备脚本生成 `data/office_home_dg/<域>/{train,val}/<类别>/` 和 `data/manifest.json`。已有相同布局时可直接传 `--data` 指向包含 `office_home_dg` 的目录。数据、权重和运行输出均不纳入 Git。
+准备脚本接受包含四个域和完整 65 类的 Office-Home ZIP，也支持重新打包的版本。脚本生成 `data/office_home_dg/<域>/{train,val}/<类别>/` 和 `data/manifest.json`。新划分按文件名排序后采样，同一随机种子下的具体样本可能与旧版不同。已有相同划分的目录可直接用于训练。原目录再次准备数据时，若种子、测试比例及文件列表一致，脚本会沿用清单中的划分并跳过已存在的图片。更换图片内容时请使用新的 `--out`。
+
+训练时用 `--data` 指向包含 `office_home_dg` 的目录，用 `--weights` 指定可信来源的兼容 ViT-B/16 权重。数据、权重和运行输出均不纳入 Git。
 
 算法对照版本为 [ADU 50a43db](https://github.com/kodaikawamura/domain-unlearning/tree/50a43db7f37ea1c5902d850a2fd40a3c1dbc0691) 和 [OVDU a720f89](https://github.com/Sumanth181099/ovdu/tree/a720f898740b877ce44bcac4c17a4e20c9524fee)。

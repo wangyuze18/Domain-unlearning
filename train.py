@@ -10,16 +10,7 @@ import numpy as np
 import yaml
 
 from method import METHODS, get_method
-from officehome import (
-    CLIP_SHA256,
-    CONFIG,
-    DOMAINS,
-    atomic_json,
-    default_seed,
-    forget_domains,
-    sha256,
-    validate_seed,
-)
+from officehome import CONFIG, DOMAINS, atomic_json, default_seed, forget_domains, validate_seed
 
 FRACTIONS = (0.25, 0.5, 0.75, 1.0)
 PAPER_SETTINGS = {
@@ -197,8 +188,8 @@ def main(argv=None):
         raise RuntimeError("CUDA is unavailable. Check --device.")
     if not (args.data / "office_home_dg").is_dir():
         raise FileNotFoundError("Run python officehome.py data/OfficeHome.zip first.")
-    if sha256(args.weights) != CLIP_SHA256:
-        raise ValueError("Expected the OpenAI ViT-B/16 weights")
+    if not args.weights.is_file():
+        raise FileNotFoundError(f"CLIP weights not found: {args.weights}")
     state = None
     if args.test:
         saved = torch.load(args.test, map_location="cpu", weights_only=True)

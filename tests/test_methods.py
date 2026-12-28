@@ -10,7 +10,7 @@ import numpy as np
 
 from method import METHODS, adu, get_method, lur, ovdu
 from method.evaluation import config_metrics
-from officehome import CLIP_SHA256, DOMAINS
+from officehome import DOMAINS
 from train import main, parse
 
 
@@ -29,6 +29,23 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             get_method("unknown")
 
+    def test_missing_weights(self):
+        with TemporaryDirectory() as tmp:
+            (Path(tmp) / "office_home_dg").mkdir()
+            with self.assertRaisesRegex(FileNotFoundError, "missing.pt"):
+                main(
+                    [
+                        "--method",
+                        "adu",
+                        "--device",
+                        "cpu",
+                        "--data",
+                        tmp,
+                        "--weights",
+                        str(Path(tmp) / "missing.pt"),
+                    ]
+                )
+
     def test_python_main_uses_registry_without_saving_weights(self):
         seen = []
 
@@ -44,7 +61,6 @@ class RegistryTests(unittest.TestCase):
         with (
             TemporaryDirectory() as tmp,
             patch.dict(METHODS, {"ovdu": run}),
-            patch("train.sha256", return_value=CLIP_SHA256),
             patch("method.data.OfficeHome") as dataset,
         ):
             (Path(tmp) / "office_home_dg").mkdir()
@@ -59,6 +75,8 @@ class RegistryTests(unittest.TestCase):
                     "0.25",
                     "--data",
                     tmp,
+                    "--weights",
+                    __file__,  # The stub method never opens the input file.
                     "--output",
                     tmp,
                     "--no-save-model",

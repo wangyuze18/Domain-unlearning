@@ -3,6 +3,7 @@
 import io
 import json
 import unittest
+import zipfile
 from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import yaml
 
-from officehome import DOMAINS, default_seed, parse_name, split_rows
+from officehome import DOMAINS, default_seed, parse_name, prepare, split_rows
 from summarize import rows, scores
 from train import output_folders, parse, save_run
 
@@ -19,22 +20,57 @@ class ProtocolTests(unittest.TestCase):
     def test_split(self):
         self.assertEqual(parse_name("folder/Real World/Alarm_Clock/xxx.jpg"), (3, "Alarm_Clock"))
         data = [
-            {"d": d, "y": c, "hash": f"{d}/{c}/{i}"}
+            {"d": d, "y": c, "name": f"{d}/{c}/{i}"}
             for d in range(4)
             for c in range(65)
             for i in range(6)
         ]
-        data.append({"d": 2, "y": 18, "hash": "0/0/1"})
-        split_rows(data, default_seed(), 0.2)
+        data.append({"d": 2, "y": 18, "name": "duplicate"})
+        duplicates = {"duplicate": "0/0/1"}
+        split_rows(data, default_seed(), 0.2, duplicates=duplicates)
         train, test = ([r for r in data if r["test"] == flag] for flag in (False, True))
-        self.assertTrue({r["hash"] for r in train}.isdisjoint(r["hash"] for r in test))
+        self.assertTrue({"duplicate", "0/0/1"} <= {r["name"] for r in train})
         for part in (train, test):
             self.assertEqual(len({(r["d"], r["y"]) for r in part}), 260)
         original = [r["test"] for r in data]
-        split_rows(data, 11, 0.2)
+        split_rows(data, 11, 0.2, duplicates=duplicates)
         self.assertNotEqual(original, [r["test"] for r in data])
-        split_rows(data, default_seed(), 0.2)
+        split_rows(data, default_seed(), 0.2, duplicates=duplicates)
         self.assertEqual(original, [r["test"] for r in data])
+
+    def test_prepare_repacked_dataset_and_reuse_split(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "repacked.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                for domain in DOMAINS:
+                    for label in range(65):
+                        for i in range(3):
+                            name = f"custom/{domain}/class_{label:02d}/{i}.JPG"
+                            # Equal sizes alone do not imply duplicate contents.
+                            z.writestr(name, f"{DOMAINS.index(domain)}{label:02d}{i}".encode())
+                z.writestr("custom/clipart/class_01/copy.png", b"0000")
+            prepare(archive, root, seed=7)
+            manifest = root / "manifest.json"
+            saved = json.loads(manifest.read_text())
+            self.assertEqual(set(saved), {"seed", "test_fraction", "domains", "classes", "rows"})
+            rows = saved["rows"]
+            self.assertEqual(len(rows), 781)
+            self.assertEqual(sum(row["test"] for row in rows), 260)
+            self.assertEqual(set(rows[0]), {"d", "y", "name", "test"})
+            self.assertFalse(rows[0]["test"])
+            self.assertFalse(next(r["test"] for r in rows if r["name"].endswith("copy.png")))
+            # An earlier run may have used a different ordering of the same candidates.
+            for row in rows[1:3]:
+                row["test"] = not row["test"]
+                src = "train" if row["test"] else "val"
+                dst = "val" if row["test"] else "train"
+                folder = root / "office_home_dg" / "art"
+                path = Path("class_00") / Path(row["name"]).name
+                (folder / src / path).rename(folder / dst / path)
+            manifest.write_text(json.dumps(saved))
+            prepare(archive, root, seed=7)
+            self.assertEqual(json.loads(manifest.read_text()), saved)
 
     def test_official_defaults(self):
         _, adu, test = parse(["--method", "adu"])
