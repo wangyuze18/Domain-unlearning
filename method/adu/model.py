@@ -9,8 +9,6 @@ from open_clip.model import convert_weights_to_lp
 from open_clip.transformer import LayerNormFp32, QuickGELU, ResidualAttentionBlock, TextTransformer
 from torch import nn
 
-from officehome import DOMAINS
-
 PROMPT_LENGTH = 8
 PROMPT_DEPTH = 9
 
@@ -121,7 +119,7 @@ def load_clip_to_cpu(weights):
 
 
 class VisualADU(nn.Module):
-    def __init__(self, backbone, classnames):
+    def __init__(self, backbone, classnames, num_domains):
         super().__init__()
         backbone.requires_grad_(False)
         tokens = tokenize([f"a photo of a {name}" for name in classnames])
@@ -132,7 +130,7 @@ class VisualADU(nn.Module):
         for name, param in self.image_encoder.named_parameters():
             param.requires_grad_("VPT" in name or "cross_attn" in name)
         # Preserve the original OfficeHomeDF head and checkpoint keys.
-        self.domain_classifier = nn.Linear(text.size(1), len(DOMAINS) * len(classnames)).to(text)
+        self.domain_classifier = nn.Linear(text.size(1), num_domains * len(classnames)).to(text)
 
     def forward(self, images):
         features, _ = self.image_encoder(images.to(self.text.dtype))

@@ -25,7 +25,7 @@ def tms_loss(zr, positive_mean, zf, yr, yf, m_confuse):
 
 
 def train_tms(model, loader, text, cfg, device):
-    with fisher_views(loader, cfg.forget) as (forget, retain):
+    with fisher_views(loader) as (forget, retain):
         mask = fisher_mask(model, forget, retain, text, fisher_threshold(cfg), device)
 
     params = dict(model.named_parameters())

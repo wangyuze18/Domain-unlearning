@@ -10,8 +10,8 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from officehome import DOMAINS
-from train import parse, seed_everything
+from data.officehome import DOMAINS
+from main import parse, seed_everything
 
 
 class ADUTests(unittest.TestCase):
@@ -88,7 +88,7 @@ class ADUTests(unittest.TestCase):
         _, cfg, _ = parse(["--method", "adu", "--forget", "art", "product"])
         cfg.epochs = 1
         seed_everything(cfg.seed)
-        model = VisualADU(Backbone(), ["dog", "cat", "horse"])
+        model = VisualADU(Backbone(), ["dog", "cat", "horse"], num_domains=4)
         self.assertFalse(model.image_encoder.base.weight.requires_grad)
         self.assertTrue(model.image_encoder.VPT.requires_grad)
         self.assertTrue(model.image_encoder.cross_attn.weight.requires_grad)
@@ -115,7 +115,9 @@ class ADUTests(unittest.TestCase):
         loss.backward()
         torch.optim.SGD(reference.parameters(), lr=1e-5, momentum=0.9, weight_decay=5e-4).step()
 
-        history = train_adu(model, [{"img": x, "label": y, "domain": d}], cfg, "cpu")
+        history = train_adu(
+            model, [{"img": x, "label": y, "domain": d, "forget": forget}], cfg, "cpu"
+        )
         self.assertAlmostEqual(history[0]["L_total"], loss.item(), places=4)
         for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
             torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-8)
@@ -182,7 +184,7 @@ class OVDUTests(unittest.TestCase):
         import torch.nn.functional as F
         from torch.utils.data import DataLoader
 
-        from method.data import PairedBatches
+        from data.dataloader import PairedBatches
         from method.ovdu.tms import train_tms
 
         class TinyCLIP(nn.Module):
@@ -206,7 +208,10 @@ class OVDUTests(unittest.TestCase):
         seed_everything(cfg.seed)
         model = TinyCLIP()
         reference = deepcopy(model)
-        samples = [{"img": torch.randn(4), "label": i % 3, "domain": i // 5} for i in range(20)]
+        samples = [
+            {"img": torch.randn(4), "label": i % 3, "domain": i // 5, "forget": i < 15}
+            for i in range(20)
+        ]
         rng = torch.Generator().manual_seed(cfg.seed)
         loader = DataLoader(samples, batch_sampler=PairedBatches(15, 5, 4, rng), generator=rng)
 

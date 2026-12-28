@@ -8,16 +8,19 @@
 
 ```bash
 # 默认在训练结束后直接测试，只保存实验记录和预测
-python train.py --method adu --forget art --device cuda:0
-python train.py --method ovdu --forget art --device cuda:1
-python train.py --method lur --forget art --device cuda:0
+python main.py --method adu --forget art --device cuda:0
+python main.py --method ovdu --forget art --device cuda:1
+python main.py --method lur --forget art --device cuda:0
 
 # 同时遗忘 art 和 clipart，保留 product 和 real_world
-python train.py --method ovdu --forget art clipart --seed 7 --gamma 1
+python main.py --method ovdu --forget art clipart --seed 7 --gamma 1
 
 # 两个方法使用同一组已见类和相同的训练图片
-python train.py --method adu  --forget product --gamma 0.5 --shots 4 --output runs
-python train.py --method ovdu --forget product --gamma 0.5 --shots 4 --no-save-model --output runs
+python main.py --method adu  --forget product --gamma 0.5 --shots 4 --output runs
+python main.py --method ovdu --forget product --gamma 0.5 --shots 4 --no-save-model --output runs
+
+# 复测时把路径替换成实际的检查点文件，方法和训练参数从文件中读取
+python main.py --model path/to/checkpoints_step_100.py --evaluation
 
 # 按遗忘域组合汇总，无需模型文件
 python summarize.py outputs > summary.csv
@@ -31,7 +34,7 @@ python summarize.py outputs > summary.csv
 
 ### 全局种子与遗忘域
 
-[config/global.yaml](config/global.yaml) 中的 `seed: 0` 是数据准备和三种方法共用的默认值。修改这一处即可更改全局默认值。单次训练也可以把下面的配置保存为 `joint.yaml`，例如运行 `python train.py --method lur --config joint.yaml`。
+[config/global.yaml](config/global.yaml) 中的 `seed: 0` 是数据准备和三种方法共用的默认值。修改这一处即可更改全局默认值。单次训练也可以把下面的配置保存为 `joint.yaml`，例如运行 `python main.py --method lur --config joint.yaml`。
 
 ```yaml
 seed: 7
@@ -40,13 +43,20 @@ gamma: [1.0]
 ```
 
 - 训练时按命令行 `--seed`、`--config`、方法的 `train.yaml`、全局默认值的顺序取第一个已设置的值。`seed` 统一控制 Python、NumPy、PyTorch、已见类选择、各域抽图和批次顺序。旧训练配置请把 `class_seed` 和 `--class-seed` 合并到 `seed` 和 `--seed`。复测旧权重时仍按原来的类别划分评估。
-- 训练直接读取已准备好的 train/val 划分。要让划分也使用种子 7，可运行 `python officehome.py data/OfficeHome.zip --seed 7 --out data_seed7`，训练时加 `--data data_seed7 --seed 7`。已有划分的种子与训练种子不同时，程序会根据 `manifest.json` 提示并记录实际划分种子。
+- 训练直接读取已准备好的 train/val 划分。要让划分也使用种子 7，可运行 `python -m data.officehome data/OfficeHome.zip --seed 7 --out data_seed7`，训练时加 `--data data_seed7 --seed 7`。已有划分的种子与训练种子不同时，程序会根据 `manifest.json` 提示并记录实际划分种子。
 - `forget` 可选 `art`、`clipart`、`product`、`real_world`，默认 `[art]`。仍支持单域写法 `forget: art`。多个域合并为一个遗忘集，域名不能重复，至少保留一个域。
 - `--gamma`（同 `--class-fraction`）默认依次运行 0.25、0.5、0.75、1，对应 16、32、49、65 个已见类。`--shots` 指每域每个已见类最多抽取的图片数。同一划分和种子下，改变遗忘域组合不会改变各域抽取的图片。三种方法的训练集都排除未见类，评估都使用完整 65 类。
 - 三种方法共用原生 PyTorch 训练循环和配对采样器。每步默认最多取 64 张遗忘图和 64 张保留图，短侧循环，尾批保留。ADU 使用整批，OVDU 和 LUR 按域标签拆分。Fisher 预计算只使用两侧各自的原始批次，每侧最多 10 批，随后恢复首轮的采样顺序。
 - 全部 γ 共用一个顺序测试加载器。训练和测试均采用 OpenCLIP 的 224 像素缩放、中心裁剪和归一化。相较于作者 ADU 的实现，这里取消了随机裁剪和水平翻转，并采用 OVDU 的配对采样。
 - `--config` 可以只写需要覆盖的训练字段，命令行优先。`--test-config` 指定完整的测试 YAML，训练后评估和单独复测共用。
-- 三种方法默认 `save_model: false`。加 `--save-model` 写入 `final.pt`，加 `--no-save-model` 可覆盖配置里的保存选项。`--test` 从权重读取训练配置，结果默认写入同级 `test/`。重复实验请用 `--output` 指定新目录。
+- 三种方法默认 `save_model: false`。加 `--no-save-model` 可覆盖配置里的保存选项。使用 `--model <路径> --evaluation` 复测时，程序从检查点读取方法、遗忘域、随机种子、shots 和 γ，自动选择该方法的测试配置。无需指定 `--method`。复测会跳过训练且不会再次保存模型，结果默认写入对应实验结果目录的 `test/`。重复实验请用 `--output` 指定新目录。
+
+### 预训练权重和训练结果
+
+- 原始 CLIP 放在 `pretrain/clip-ViT-B-16/ViT-B-16.pt`，也可用 `--weights` 指定其他文件。
+- 仅显式开启 `--save-model` 或设置 `save_model: true` 时保存训练后的权重，默认路径为 `models/{method}/{hyperparameter}/checkpoints_step_{step}.py`。`hyperparameter` 包含遗忘域、shots、seed、γ 和训练超参数。`step` 是所有轮次累计的优化器更新次数，Fisher 预计算和 LUR 内层虚拟更新不计入。每个 γ 仅在训练结束时保存一次。
+- `checkpoints_step_100.py` 表示累计完成 100 次优化器更新。此类文件使用 PyTorch 二进制格式，请勿作为 Python 脚本执行。复测也支持包含 `method`、`train` 和 `state_dict` 的旧版 `.pt` 检查点。
+- `--model-root` 可指定模型根目录。实际保存路径记入 `metrics.json` 的 `saved_checkpoint`。相同路径已有权重时不会覆盖。
 
 训练结果位于 `outputs/<方法>/<遗忘域>/n<shots>_seed<seed>/cf<γ>/`。多域按固定顺序用 `+` 连接，例如 `outputs/ovdu/art+clipart/n8_seed7/cf1/`。`metrics.json` 记录实际配置、逐域准确率和作者指标，训练时还会记录逐轮损失 `metrics.history`。测试配置中的 `save_predictions` 控制 `predictions.npz`，ADU 还会按作者格式写入 `adu.csv`。
 
@@ -67,18 +77,18 @@ $$
 
 ```bash
 # 完整二阶 LUR，训练后直接评估
-python train.py --method lur --forget art --gamma 0.5 --shots 8 --no-save-model --output runs/full
+python main.py --method lur --forget art --gamma 0.5 --shots 8 --no-save-model --output runs/full
 
 # 一阶近似，前向仍使用临时 ViT 权重，反向忽略保留梯度对原参数的导数
-python train.py --method lur --forget art --gamma 0.5 --shots 8 --first-order --output runs/fo
+python main.py --method lur --forget art --gamma 0.5 --shots 8 --first-order --output runs/fo
 
 # NegGrad+，两项都在当前 ViT 权重上计算
-python train.py --method lur --forget art --gamma 0.5 --shots 8 --alpha 0 --output runs/neggrad
+python main.py --method lur --forget art --gamma 0.5 --shots 8 --alpha 0 --output runs/neggrad
 ```
 
 - [训练配置](config/lur/train.yaml) 中的 `alpha`（内层步长）和 `lr`（外层学习率）默认均为 0.001，`lambda_f` 为 1，SGD 动量为 0.9。这些是本仓库的实验起点。命令行可用 `--alpha`、`--lambda-f`、`--first-order` 覆盖，其他训练参数可通过 `--config` 设置。
 - 二阶 LUR 的保留分支使用 PyTorch 的数学注意力后端，支持对注意力梯度求导。整个 ViT 的二阶计算需要较多显存，显存有限时可在训练 YAML 中减小每侧的 `batch_size`。CPU 训练还可将训练和测试配置中的 `num_workers` 都设为 0。
-- `final.pt` 保存完整的 ViT、固定文本向量、温度系数和训练配置。复测仍需要原始 ViT-B/16 权重和同一数据划分来计算零样本基线。`metrics.editable` 为 `visual`。用 `--test` 复测旧版仅含视觉投影的权重时，程序将其装回原始 ViT，并标注 `visual.proj`。
+- LUR 的检查点保存完整的 ViT、固定文本向量、温度系数和训练配置。复测仍需要原始 ViT-B/16 权重和同一数据划分来计算零样本基线。`metrics.editable` 为 `visual`。复测旧版仅含视觉投影的权重时，程序将其装回原始 ViT，并标注 `visual.proj`。
 
 ## ADU 和 OVDU 论文参数
 
@@ -97,10 +107,10 @@ python train.py --method lur --forget art --gamma 0.5 --shots 8 --alpha 0 --outp
 
 ## 在 Python 中调用
 
-完整训练和评估可以直接调用 [train.main](train.py)。它接受与命令行相同的参数列表。
+完整训练和评估可以直接调用 [main.main](main.py)。它接受与命令行相同的参数列表。
 
 ```python
-from train import main
+from main import main
 
 main(["--method", "ovdu", "--forget", "art", "clipart",
       "--shots", "1", "--gamma", "0.25", "--no-save-model"])
@@ -115,7 +125,7 @@ run = get_method("ovdu")
 assert run is METHODS["ovdu"] is ovdu.run
 ```
 
-三个入口的签名均为 `run(args, data, state, runs)`。其中 `args` 是运行参数，`data` 是 `OfficeHome` 实例，训练时 `state=None`，复测时传入模型的状态字典。`runs` 逐次提供 `(gamma, folder, loader, metrics)`。每组训练和评估完成后，入口产出 `(gamma, model, predictions, metrics)`。权重写入由 `train.py` 的 `save_model` 选项控制。
+三个入口的签名均为 `run(args, data, state, runs)`。其中 `args` 是运行参数，`data` 是 `DomainUnlearningDataLoader` 实例，训练时 `state=None`，复测时传入模型的状态字典。`runs` 逐次提供 `(gamma, folder, loader, metrics)`。每组训练和评估完成后，入口产出 `(gamma, model, predictions, metrics)`。权重写入由 `main.py` 的 `save_model` 选项控制。
 
 ## 方法目录
 
@@ -129,12 +139,29 @@ assert run is METHODS["ovdu"] is ovdu.run
 
 ## 共享代码
 
-- [train.py](train.py) 负责命令行、配置、模型保存和加载。
-- [officehome.py](officehome.py) 按域和类别划分数据。标准 Office-Home 数据集有 12,530 张训练图和 3,058 张测试图。脚本只对文件大小相同的图片比较内容，完全重复的图片都留在训练侧。
-- [method/data.py](method/data.py) 统一读取 Office-Home、选类、抽样、构建批次和按域整理预测。每批包含 `img`、`label`、`domain`。
+- [main.py](main.py) 负责命令行、配置、模型保存和加载。
+- [data/officehome.py](data/officehome.py) 负责 Office-Home 压缩包解析、目录读取、域次序和类别映射。标准 Office-Home 数据集有 12,530 张训练图和 3,058 张测试图。脚本只对文件大小相同的图片比较内容，完全重复的图片都留在训练侧。
+- [data/dataloader.py](data/dataloader.py) 统一划分训练集和验证集、遗忘域和保留域、已见类和未见类，负责每域抽样、配对组批和按域整理预测。训练批次包含 `img`、`label`、`domain` 和布尔掩码 `forget`。
+- [data/common.py](data/common.py) 负责读取全局种子、校验域名和写入实验元数据。
 - [method/engine.py](method/engine.py) 统一执行域分组、反向传播、梯度掩码、优化器更新、逐轮调度、损失记录和预测。
 - [method/evaluation.py](method/evaluation.py) 为 OVDU 和 LUR 计算已见类、未见类及全类别的分域指标、调和平均和选择性。
 - [实验分支的历史报告](https://github.com/wangyuze18/Domain-unlearning/tree/experiment/officehome-openclip/results) 单独保存，当前训练无需读取这些报告。
+
+### 独立构建数据加载器
+
+```python
+from data.officehome import OfficeHome
+from data.dataloader import DomainUnlearningDataLoader
+from main import parse
+
+args, cfg, test = parse(["--method", "ovdu", "--forget", "art", "clipart"])
+dataset = OfficeHome(args.data)
+data = DomainUnlearningDataLoader(dataset, cfg, test)
+train_loader, metrics = data.training(gamma=0.25)
+test_loader = data.test_loader
+```
+
+新数据集可在 `data/` 下增加独立模块。数据集对象提供有序域名 `domains`、类别名 `classnames`、按域名索引的 `train` 和 `val`，每个域的值是 `(图片路径, 类别编号)` 列表。可选的 `split_seed` 用于记录原始划分种子。通用加载器根据域顺序分配编号，无需从图片路径推断域名。
 
 ## 新环境
 
@@ -147,12 +174,12 @@ python -m pip install -r requirements.txt
 
 python -m unittest discover -s tests -v
 
-mkdir -p data weights
+mkdir -p data pretrain/clip-ViT-B-16
 curl -fL -o data/OfficeHome.zip \
   https://huggingface.co/huangyuyang11/officehome/resolve/main/OfficeHomeDataset_10072016.zip
-curl -fL -o weights/ViT-B-16.pt \
+curl -fL -o pretrain/clip-ViT-B-16/ViT-B-16.pt \
   https://openaipublic.azureedge.net/clip/models/5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f/ViT-B-16.pt
-python officehome.py data/OfficeHome.zip
+python -m data.officehome data/OfficeHome.zip
 ```
 
 准备脚本接受包含四个域和完整 65 类的 Office-Home ZIP，也支持重新打包的版本。脚本生成 `data/office_home_dg/<域>/{train,val}/<类别>/` 和 `data/manifest.json`。新划分按文件名排序后采样，同一随机种子下的具体样本可能与旧版不同。已有相同划分的目录可直接用于训练。原目录再次准备数据时，若种子、测试比例及文件列表一致，脚本会沿用清单中的划分并跳过已存在的图片。更换图片内容时请使用新的 `--out`。

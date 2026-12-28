@@ -4,8 +4,11 @@ __pycache__/
 .ruff_cache/
 .venv/
 env.sh
-weights/
-data/
+/pretrain/
+/models/
+checkpoints_step_*.py
+/data/*
+!/data/*.py
 outputs/
 runs/
 *.pt

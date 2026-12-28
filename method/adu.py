@@ -18,7 +18,9 @@ def run(args, data, state, runs):
         raise ValueError("The original ADU uses FP16 on CUDA")
     cfg = data.cfg
     for gamma, folder, loader, metrics in runs:
-        model = VisualADU(load_clip_to_cpu(args.weights).to(args.device), data.classnames)
+        model = VisualADU(
+            load_clip_to_cpu(args.weights).to(args.device), data.classnames, len(data.domains)
+        )
         if state is None:
             metrics["history"] = train_adu(model, loader, cfg, args.device)
         else:

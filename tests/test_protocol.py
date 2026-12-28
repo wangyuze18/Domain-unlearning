@@ -7,13 +7,16 @@ import zipfile
 from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 import numpy as np
 import yaml
 
-from officehome import DOMAINS, default_seed, parse_name, prepare, split_rows
+from data.common import default_seed
+from data.dataloader import split_rows
+from data.officehome import DOMAINS, parse_name, prepare
+from main import checkpoint_path, output_folders, parse, save_run
 from summarize import rows, scores
-from train import output_folders, parse, save_run
 
 
 class ProtocolTests(unittest.TestCase):
@@ -203,6 +206,53 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual((cfg.seed, cfg.shots), (7, 2))
         self.assertEqual([p.name for p in output_folders(args, cfg).values()], ["cf0.25", "cf0.5"])
 
+    def test_model_layout_and_optimizer_steps(self):
+        history = [{"steps": 7}, {"steps": 3}]
+        for method in ("adu", "ovdu", "lur"):
+            args, cfg, _ = parse(
+                ["--method", method, "--gamma", "0.25", "--forget", "product", "art"]
+            )
+            self.assertEqual(args.weights, Path("pretrain/clip-ViT-B-16/ViT-B-16.pt"))
+            path = checkpoint_path(args, cfg, history)
+            self.assertEqual(path.parts[:2], ("models", method))
+            self.assertEqual(len(path.parts), 4)
+            self.assertTrue(path.parts[2].startswith("art+product_n8_seed0_cf0.25_"))
+            self.assertIn(f"lr-{cfg.lr}", path.parts[2])
+            self.assertEqual(path.name, "checkpoints_step_10.py")
+            cfg.gamma = [1.0]
+            self.assertNotEqual(checkpoint_path(args, cfg, history), path)
+
+    def test_save_target_is_separate_from_results(self):
+        preds = {d: {"preds": np.array([0]), "labels": np.array([0])} for d in DOMAINS}
+        with TemporaryDirectory() as tmp, patch("torch.save") as save:
+            root = Path(tmp)
+            args, cfg, test = parse(
+                [
+                    "--method",
+                    "ovdu",
+                    "--save-model",
+                    "--gamma",
+                    "1",
+                    "--model-root",
+                    str(root / "models"),
+                    "--output",
+                    str(root / "results"),
+                ]
+            )
+            folder = output_folders(args, cfg)[1.0]
+            folder.mkdir(parents=True)
+            metrics = {"history": [{"steps": 17}]}
+            model = Mock()
+            model.state_dict.return_value = {}
+            save_run(folder, args, cfg, test, model, preds, metrics)
+            save.assert_called_once()
+            path = save.call_args.args[1]
+            self.assertEqual(path.relative_to(root).parts[:2], ("models", "ovdu"))
+            self.assertEqual(path.name, "checkpoints_step_17.py")
+            report = json.loads((folder / "metrics.json").read_text())
+            self.assertEqual(report["saved_checkpoint"], str(path))
+            self.assertFalse(path.exists())
+
     def test_no_save_and_summary(self):
         preds = {d: {"preds": np.array([0, 1]), "labels": np.array([0, 0])} for d in DOMAINS}
         with TemporaryDirectory() as tmp:
@@ -242,6 +292,11 @@ class ProtocolTests(unittest.TestCase):
 
     def test_reject_invalid_runs(self):
         for extra in (
+            [],
+            ["--evaluation"],
+            ["--model", __file__],
+            ["--model", __file__, "--evaluation", "--seed", "1"],
+            ["--model", __file__, "--evaluation", "--save-model"],
             ["--method", "joint"],
             ["--method", "adu", "--shots", "-1"],
             ["--method", "adu", "--forget", "art", "art"],

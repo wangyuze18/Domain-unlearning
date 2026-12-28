@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from method.lur.model import VisualLUR, load_clip
 from method.lur.training import lur_loss, train_lur
-from train import parse
+from main import parse
 
 
 class LURConfigTests(unittest.TestCase):
@@ -157,7 +157,7 @@ class LURTests(unittest.TestCase):
         expected = [p.detach() - cfg.lr * g for p, g in zip(self.params, grads)]
         text = self.model.text.clone()
         scale = self.model.scale.clone()
-        batch = {"img": self.x, "label": self.y, "domain": self.domains}
+        batch = {"img": self.x, "label": self.y, "domain": self.domains, "forget": self.forget}
         history = train_lur(self.model, [batch], cfg, "cpu")
         self.assertEqual(history[0]["steps"], 1)
         for p, target in zip(self.params, expected):
@@ -193,7 +193,7 @@ class LURTests(unittest.TestCase):
         before = {k: p.detach().clone() for k, p in clip.named_parameters()}
         _, cfg, _ = parse(["--method", "lur", "--forget", "art", "product"])
         cfg.epochs = 1
-        batch = {"img": images, "label": self.y, "domain": self.domains}
+        batch = {"img": images, "label": self.y, "domain": self.domains, "forget": self.forget}
         train_lur(model, [batch], cfg, "cpu")
         for name, p in clip.named_parameters():
             with self.subTest(name=name):

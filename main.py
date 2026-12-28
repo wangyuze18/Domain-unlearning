@@ -9,9 +9,11 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+from data.common import CONFIG, atomic_json, default_seed, forget_domains, validate_seed
+from data.officehome import OfficeHome
 from method import METHODS, get_method
-from officehome import CONFIG, DOMAINS, atomic_json, default_seed, forget_domains, validate_seed
 
+DEFAULT_WEIGHTS = Path("pretrain/clip-ViT-B-16/ViT-B-16.pt")
 FRACTIONS = (0.25, 0.5, 0.75, 1.0)
 PAPER_SETTINGS = {
     "adu": {
@@ -51,18 +53,34 @@ def seed_everything(seed):
     torch.manual_seed(seed)  # Seeds CPU and all CUDA devices.
 
 
+def test_settings(args):
+    test = argparse.Namespace(**read_config(args.test_config or CONFIG / args.method / "test.yaml"))
+    if not hasattr(test, "num_workers"):
+        test.num_workers = 4
+    if test.batch_size < 1 or not isinstance(test.save_predictions, bool):
+        raise ValueError("invalid batch_size or save_predictions in test configuration")
+    return test
+
+
 def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--method", required=True, choices=tuple(METHODS))
+    p.add_argument(
+        "--method", choices=tuple(METHODS), help="training method (inferred for evaluation)"
+    )
     p.add_argument("--config", type=Path, help="override values in the method's train.yaml")
     p.add_argument("--test-config", type=Path, help="replace the method's test.yaml")
-    p.add_argument("--test", type=Path, metavar="FINAL.PT", help="evaluate without training")
+    p.add_argument("--model", type=Path, metavar="PATH", help="trained checkpoint for evaluation")
+    p.add_argument("--evaluation", action="store_true", help="evaluate --model without training")
+    p.add_argument("--test", type=Path, help=argparse.SUPPRESS)  # Older evaluation commands.
     p.add_argument("--data", type=Path, default=Path("data"))
-    p.add_argument("--weights", type=Path, default=Path("weights/ViT-B-16.pt"))
-    p.add_argument("--output", type=Path)
+    p.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS, help="pretrained CLIP file")
+    p.add_argument("--model-root", type=Path, default=Path("models"), help="saved model root")
+    p.add_argument("--output", type=Path, help="directory for evaluation results")
     p.add_argument("--device", default="cuda", help="cuda, cuda:0, cuda:1 or cpu (OVDU/LUR)")
     group = p.add_argument_group("training overrides", argument_default=argparse.SUPPRESS)
-    group.add_argument("--forget", nargs="+", choices=DOMAINS, help="domains to forget jointly")
+    group.add_argument(
+        "--forget", nargs="+", choices=OfficeHome.domains, help="domains to forget jointly"
+    )
     group.add_argument("--shots", type=int, help="images per domain and seen class")
     group.add_argument("--seed", type=int, help="global seed (default from config/global.yaml)")
     group.add_argument("--gamma", "--class-fraction", type=float, nargs="+", choices=FRACTIONS)
@@ -76,24 +94,31 @@ def parse(argv=None):
         help="stop gradients through the inner gradient (default: full LUR)",
     )
     args = p.parse_args(argv)
-    root = CONFIG / args.method
-    test = argparse.Namespace(**read_config(args.test_config or root / "test.yaml"))
-    if not hasattr(test, "num_workers"):
-        test.num_workers = 4
-    if test.batch_size < 1 or not isinstance(test.save_predictions, bool):
-        p.error("invalid batch_size or save_predictions in test configuration")
+    if args.test is not None:
+        if args.model is not None:
+            p.error("specify only one checkpoint path")
+        args.model, args.evaluation = args.test, True
+    if args.evaluation != (args.model is not None):
+        p.error("use --model PATH and --evaluation together")
     lur_keys = ("alpha", "lambda_f", "first_order")
-    if args.method != "lur" and any(k in vars(args) for k in lur_keys):
-        p.error("--alpha, --lambda-f and --first-order require --method lur")
     keys = ("forget", "shots", "seed", "gamma", "save_model", *lur_keys)
     overrides = {k: vars(args)[k] for k in keys if k in vars(args)}
-    if args.test:
+    if args.evaluation:
         if overrides or args.config:
-            p.error("--test uses the training configuration saved in the checkpoint")
-        if not args.test.is_file():
-            p.error(f"No checkpoint at {args.test}. Train with --save-model first.")
-        return args, None, test
+            p.error("--evaluation uses the training configuration saved in the checkpoint")
+        if not args.model.is_file():
+            p.error(f"No checkpoint at {args.model}. Train with --save-model first.")
+        return args, None, None
 
+    if not args.method:
+        p.error("training requires --method")
+    if args.method != "lur" and any(k in vars(args) for k in lur_keys):
+        p.error("--alpha, --lambda-f and --first-order require --method lur")
+    root = CONFIG / args.method
+    try:
+        test = test_settings(args)
+    except ValueError as exc:
+        p.error(str(exc))
     settings = {"seed": default_seed(), **read_config(root / "train.yaml")}
     custom = read_config(args.config) if args.config else {}
     if not isinstance(custom, dict):
@@ -110,7 +135,7 @@ def parse(argv=None):
     cfg = argparse.Namespace(**settings)
     try:
         validate_seed(cfg.seed)
-        cfg.forget = forget_domains(cfg.forget)
+        cfg.forget = forget_domains(cfg.forget, OfficeHome.domains)
     except ValueError as exc:
         p.error(str(exc))
     if any(type(settings[k]) is not int for k in ("shots", "epochs", "batch_size", "num_workers")):
@@ -139,16 +164,51 @@ def parse(argv=None):
     return args, cfg, test
 
 
+def load_checkpoint(args):
+    """Read a checkpoint once and select its method before loading the evaluation settings."""
+    import torch
+
+    saved = torch.load(args.model, map_location="cpu", weights_only=True)
+    if not isinstance(saved, dict) or saved.get("method") not in METHODS:
+        raise ValueError("Checkpoint must identify a registered method")
+    if args.method and args.method != saved["method"]:
+        raise ValueError("Checkpoint and --method disagree")
+    args.method = saved["method"]
+    if not isinstance(saved.get("train"), dict) or not isinstance(saved.get("state_dict"), dict):
+        raise ValueError("Checkpoint must contain train and state_dict")
+    cfg = argparse.Namespace(**saved["train"])
+    cfg.forget = forget_domains(cfg.forget, OfficeHome.domains)
+    state = saved["state_dict"]
+    if args.method == "adu" and "text" not in state:
+        raise ValueError("This ADU checkpoint predates the fixed text template. Retrain ADU.")
+    return cfg, test_settings(args), state
+
+
 def output_folders(args, cfg):
-    if args.test:
-        return {cfg.gamma[0]: args.output or args.test.parent / "test"}
+    if args.evaluation and args.output:
+        return {cfg.gamma[0]: args.output}
     base = (
         (args.output or Path("outputs"))
         / args.method
         / "+".join(cfg.forget)
         / f"n{cfg.shots}_seed{cfg.seed}"
     )
-    return {g: base / f"cf{g:g}" for g in cfg.gamma}
+    folders = {g: base / f"cf{g:g}" for g in cfg.gamma}
+    if args.evaluation:
+        return {g: folder / "test" for g, folder in folders.items()}
+    return folders
+
+
+def checkpoint_path(args, cfg, history):
+    """Group each completed run by method, training settings and optimizer step."""
+    (gamma,) = cfg.gamma
+    parts = ["+".join(cfg.forget), f"n{cfg.shots}", f"seed{cfg.seed}", f"cf{gamma:g}"]
+    excluded = {"forget", "shots", "seed", "gamma", "save_model", "num_workers"}
+    for name in sorted(vars(cfg).keys() - excluded):
+        value = getattr(cfg, name)
+        parts.append(f"{name}-{'auto' if value is None else value}")
+    step = sum(epoch["steps"] for epoch in history)
+    return args.model_root / args.method / "_".join(parts) / f"checkpoints_step_{step}.py"
 
 
 def save_run(folder, args, cfg, test, model, predictions, metrics):
@@ -163,15 +223,21 @@ def save_run(folder, args, cfg, test, model, predictions, metrics):
     if test.save_predictions:
         arrays = {f"{d}_{k}": v for d, block in predictions.items() for k, v in block.items()}
         np.savez_compressed(folder / "predictions.npz", **arrays)
-    if args.test:
-        report["evaluated_checkpoint"] = str(args.test)
+    if args.evaluation:
+        report["evaluated_checkpoint"] = str(args.model)
     elif cfg.save_model:
         import torch
 
+        path = checkpoint_path(args, cfg, metrics["history"])
+        if path.exists():
+            raise FileExistsError(f"{path} already exists. Select a different --model-root.")
+        path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {"method": args.method, "train": vars(cfg), "state_dict": model.state_dict()},
-            folder / "final.pt",
+            path,
         )
+        report["saved_checkpoint"] = str(path)
+        print("Checkpoint", path, flush=True)
     atomic_json(folder / "metrics.json", report)
     print("Top-1 (%)", accuracy, "\nResults", folder, flush=True)
 
@@ -186,29 +252,20 @@ def main(argv=None):
 
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable. Check --device.")
-    if not (args.data / "office_home_dg").is_dir():
-        raise FileNotFoundError("Run python officehome.py data/OfficeHome.zip first.")
     if not args.weights.is_file():
         raise FileNotFoundError(f"CLIP weights not found: {args.weights}")
     state = None
-    if args.test:
-        saved = torch.load(args.test, map_location="cpu", weights_only=True)
-        if saved["method"] != args.method:
-            raise ValueError("Checkpoint and --method disagree")
-        cfg = argparse.Namespace(**saved["train"])
-        cfg.forget = forget_domains(cfg.forget)
-        state = saved["state_dict"]
-        if args.method == "adu" and "text" not in state:
-            raise ValueError("This ADU checkpoint predates the fixed text template. Retrain ADU.")
+    if args.evaluation:
+        cfg, test, state = load_checkpoint(args)
 
     folders = output_folders(args, cfg)
     for folder in folders.values():
         if folder.exists() and any(folder.iterdir()):
             raise FileExistsError(f"{folder} is not empty. Select a different --output.")
-    from method.data import OfficeHome
+    from data.dataloader import DomainUnlearningDataLoader
 
     seed_everything(cfg.seed)
-    data = OfficeHome(args.data, cfg, test)
+    data = DomainUnlearningDataLoader(OfficeHome(args.data), cfg, test)
     run = get_method(args.method)
 
     for folder in folders.values():
@@ -218,7 +275,11 @@ def main(argv=None):
         # A fraction run alone must start with the same RNG state as in a sweep.
         for gamma, folder in folders.items():
             seed_everything(cfg.seed)
-            yield gamma, folder, *data.training(gamma)
+            if args.evaluation:
+                _, _, metrics = data.split(gamma)
+                yield gamma, folder, None, metrics
+            else:
+                yield gamma, folder, *data.training(gamma)
 
     for gamma, model, predictions, metrics in run(args, data, state, runs()):
         single = argparse.Namespace(**(vars(cfg) | {"gamma": [gamma]}))

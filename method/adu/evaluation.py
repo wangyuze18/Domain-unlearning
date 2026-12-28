@@ -2,8 +2,6 @@
 
 import csv
 
-from officehome import DOMAINS
-
 
 def evaluate(predictions, forget, folder):
     """ADU pools samples across domains for A and F, and reports percentages."""
@@ -13,7 +11,7 @@ def evaluate(predictions, forget, folder):
     def accuracy(domains):
         return sum(correct[d] for d in domains) / sum(counts[d] for d in domains)
 
-    retain_acc = accuracy([d for d in DOMAINS if d not in forget])
+    retain_acc = accuracy([d for d in predictions if d not in forget])
     forget_acc = accuracy(forget)
     error = 1 - forget_acc
     denom = retain_acc + error

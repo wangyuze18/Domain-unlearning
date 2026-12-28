@@ -1,48 +1,49 @@
-"""Build the Office-Home train/val tree shared by all training methods."""
+"""Prepare Office-Home and read its per-domain train/val image folders."""
 
 import argparse
 import json
-import random
 import zipfile
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 
-CONFIG = Path(__file__).resolve().parent / "config"
 DOMAINS = ("art", "clipart", "product", "real_world")
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 
 
-def default_seed():
-    import yaml
+class OfficeHome:
+    """Read a prepared dataset without choosing any forget domains or classes."""
 
-    return yaml.safe_load((CONFIG / "global.yaml").read_text(encoding="utf-8"))["seed"]
+    domains = DOMAINS
 
-
-def validate_seed(seed):
-    # NumPy's global RNG requires an unsigned 32-bit seed.
-    if type(seed) is not int or not 0 <= seed < 2**32:
-        raise ValueError("seed must be an integer between 0 and 4294967295")
-
-
-def forget_domains(value):
-    """Accept old single-domain settings and give each joint run a stable order."""
-    domains = [value] if isinstance(value, str) else value
-    if not isinstance(domains, list) or not domains or any(d not in DOMAINS for d in domains):
-        raise ValueError(f"forget must specify one or more domains from {DOMAINS}")
-    if len(set(domains)) != len(domains):
-        raise ValueError("duplicate forget domains")
-    if len(domains) == len(DOMAINS):
-        raise ValueError("at least one domain must be retained")
-    return [d for d in DOMAINS if d in domains]
+    def __init__(self, root):
+        root = Path(root)
+        self.root = (root / "office_home_dg").resolve()
+        if not self.root.is_dir():
+            raise FileNotFoundError(
+                f"Missing {self.root}. Run python -m data.officehome data/OfficeHome.zip --out {root}"
+            )
+        manifest = root / "manifest.json"
+        self.split_seed = None
+        if manifest.is_file():
+            self.split_seed = json.loads(manifest.read_text(encoding="utf-8")).get("seed")
+        self.train, self.val, self.classnames = load_splits(self.root)
 
 
-def atomic_json(path, obj):
-    path = Path(path)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(
-        (json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-    )
-    tmp.replace(path)
+def load_splits(root):
+    """Use the same sorted class IDs for every domain and both splits."""
+    from torchvision.datasets import ImageFolder
+
+    train, val = {}, {}
+    classes = None
+    for domain in DOMAINS:
+        for split, dest in (("train", train), ("val", val)):
+            folder = ImageFolder(root / domain / split)
+            if classes is None:
+                classes = folder.classes
+            elif folder.classes != classes:
+                raise ValueError(f"Class folders in {domain}/{split} differ from art/train.")
+            dest[domain] = folder.samples
+    return train, val, [name.replace("_", " ") for name in classes]
 
 
 def parse_name(name):
@@ -77,39 +78,16 @@ def duplicate_sources(archive, rows):
     return duplicates
 
 
-def split_rows(rows, seed, test_fraction, *, duplicates=None, previous_test=None):
-    """Keep exact image duplicates together, even across domains and classes."""
-    if not 0 < test_fraction < 1:
-        raise ValueError("test_fraction must be between zero and one")
-    rng = random.Random(seed)
-    cells = defaultdict(set)
-    counts = Counter()
-    duplicates = duplicates or {}
-    for r in rows:
-        image = duplicates.get(r["name"], r["name"])
-        cells[r["d"], r["y"]].add(image)
-        counts[image] += 1
-    # Reserve exact duplicates for training to avoid crossing the split boundary.
-    test = set()
-    for cell, values in sorted(cells.items()):
-        candidates = sorted(name for name in values if counts[name] == 1)
-        n = max(1, round(len(values) * test_fraction))
-        n = min(n, len(candidates), len(values) - 1)
-        if n < 1:
-            raise ValueError(f"Insufficient unique samples for {cell}")
-        if previous_test is None:
-            test.update(rng.sample(candidates, n))
-        else:
-            selected = previous_test.intersection(candidates)
-            if len(selected) != n:
-                raise ValueError(f"Existing split differs for {cell}. Use a new --out.")
-            test.update(selected)
-    for r in rows:
-        r["test"] = r["name"] in test
-    return rows
-
-
 def prepare(archive, root, seed=None, fraction=0.2):
+    # Support both python -m data.officehome and python data/officehome.py.
+    if __package__:
+        from .common import atomic_json, default_seed, validate_seed
+        from .dataloader import split_rows
+    else:
+        from common import atomic_json, default_seed, validate_seed
+        from dataloader import split_rows
+
+    root = Path(root)
     if seed is None:
         seed = default_seed()
     validate_seed(seed)

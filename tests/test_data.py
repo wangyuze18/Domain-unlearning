@@ -4,12 +4,14 @@ import random
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
-from officehome import DOMAINS
-from train import parse, seed_everything
+from data.dataloader import DomainUnlearningDataLoader
+from data.officehome import DOMAINS, OfficeHome
+from main import parse, seed_everything
 
 
 class DataTests(unittest.TestCase):
@@ -31,12 +33,10 @@ class DataTests(unittest.TestCase):
                         image.save(folder / "1.jpg")
 
     def load(self, method, *extra):
-        from method.data import OfficeHome
-
         _, cfg, test = parse(["--method", method, "--shots", "1", *extra])
         cfg.num_workers = test.num_workers = 0
         cfg.batch_size = 3  # Exercise short final batches and cycling on either side.
-        return OfficeHome(self.root, cfg, test)
+        return DomainUnlearningDataLoader(OfficeHome(self.root), cfg, test)
 
     def test_seed_controls_all_sampling(self):
         import torch
@@ -58,6 +58,39 @@ class DataTests(unittest.TestCase):
         self.assertEqual(order, list(a.training(1)[0].batch_sampler))
         self.assertNotEqual(order, list(c.training(1)[0].batch_sampler))
 
+    def test_adapter_controls_domain_ids_without_folder_conventions(self):
+        import torch
+        from PIL import Image
+
+        domains = ("west", "east", "north")
+        # All domains share the same flat folder. Dictionary order also differs.
+        rows = {}
+        for domain in reversed(domains):
+            rows[domain] = []
+            for label in range(4):
+                path = self.root / f"{domain}_{label}.png"
+                Image.new("RGB", (4, 4)).save(path)
+                rows[domain].append((path, label))
+        dataset = SimpleNamespace(
+            domains=domains, train=rows, val=rows, classnames=["a", "b", "c", "d"]
+        )
+        cfg = SimpleNamespace(
+            forget=["north", "west"], shots=1, seed=0, num_workers=0, batch_size=4
+        )
+        test = SimpleNamespace(num_workers=0, batch_size=12)
+        data = DomainUnlearningDataLoader(dataset, cfg, test)
+        self.assertEqual(data.others, ["east"])
+        loader, info = data.training(0.5)
+        self.assertEqual((info["n_forget"], info["n_retain"]), (4, 2))
+        batch = next(iter(loader))
+        self.assertTrue(torch.equal(batch["forget"], batch["domain"] != 1))
+        self.assertEqual(set(batch["label"].tolist()), set(info["seen"]))
+        val = next(iter(data.test_loader))
+        self.assertEqual(val["domain"].tolist(), [0] * 4 + [1] * 4 + [2] * 4)
+        outputs = data.predictions(list(range(12)), val["label"].tolist())
+        self.assertEqual(list(outputs), list(domains))
+        self.assertEqual(outputs["north"]["preds"].tolist(), [8, 9, 10, 11])
+
     def test_shared_support_and_full_test_vocabulary(self):
         import torch
 
@@ -78,7 +111,7 @@ class DataTests(unittest.TestCase):
             previous = seen
             self.assertEqual(len(seen), int(8 * gamma))
             self.assertEqual(set(metrics["heldout"]), set(range(8)) - seen)
-            self.assertEqual({label for _, label in mixed.dataset.samples}, seen)
+            self.assertEqual({label for _, label, _ in mixed.dataset.samples}, seen)
 
     def test_joint_batches_and_fisher_replay(self):
         import torch
@@ -96,14 +129,14 @@ class DataTests(unittest.TestCase):
                 self.assertEqual(mixed.dataset.samples, paired.dataset.samples)
                 self.assertEqual(metrics["n_forget"], 4 * len(domains))
                 self.assertEqual(metrics["n_retain"], 4 * len(ovdu.others))
-                with fisher_views(paired, ovdu.cfg.forget) as (f, r):
+                with fisher_views(paired) as (f, r):
                     forget, retain = list(f), list(r)
                 self.assertEqual(sum(len(y) for _, y in forget), metrics["n_forget"])
                 self.assertEqual(sum(len(y) for _, y in retain), metrics["n_retain"])
                 targets = torch.tensor([DOMAINS.index(d) for d in domains])
                 for epoch in range(2):
                     for step, (a, b) in enumerate(zip(mixed, paired, strict=True)):
-                        for key in ("img", "label", "domain"):
+                        for key in ("img", "label", "domain", "forget"):
                             self.assertTrue(torch.equal(a[key], b[key]))
                         if epoch == 0:
                             xf, yf = forget[step % len(forget)]
@@ -111,6 +144,7 @@ class DataTests(unittest.TestCase):
                             self.assertTrue(torch.equal(b["img"], torch.cat((xf, xr))))
                             self.assertTrue(torch.equal(b["label"], torch.cat((yf, yr))))
                             mask = torch.isin(b["domain"], targets)
+                            self.assertTrue(torch.equal(mask, b["forget"]))
                             self.assertTrue(mask[: len(yf)].all())
                             self.assertFalse(mask[len(yf) :].any())
 

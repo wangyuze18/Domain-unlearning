@@ -4,12 +4,9 @@ from collections import defaultdict
 
 import torch
 
-from officehome import DOMAINS
-
 
 def train_epochs(model, loader, cfg, device, optimizer, objective, *, scheduler=None, masks=()):
     """Each objective returns scalar loss terms with L_total as the backward target."""
-    targets = torch.tensor([DOMAINS.index(d) for d in cfg.forget], device=device)
     history = []
     for epoch in range(1, cfg.epochs + 1):
         model.train()
@@ -19,7 +16,7 @@ def train_epochs(model, loader, cfg, device, optimizer, objective, *, scheduler=
             images = batch["img"].to(device)
             labels = batch["label"].to(device)
             domains = batch["domain"].to(device)
-            forget = torch.isin(domains, targets)
+            forget = batch["forget"].to(device)
 
             # Some masked parameters are absent from the optimizer but still get gradients.
             model.zero_grad(set_to_none=True)

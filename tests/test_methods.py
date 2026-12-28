@@ -10,8 +10,8 @@ import numpy as np
 
 from method import METHODS, adu, get_method, lur, ovdu
 from method.evaluation import config_metrics
-from officehome import DOMAINS
-from train import main, parse
+from data.officehome import DOMAINS
+from main import load_checkpoint, main, parse
 
 
 class RegistryTests(unittest.TestCase):
@@ -28,6 +28,66 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(Path(model.__file__).resolve(), root / name / "model.py")
         with self.assertRaises(ValueError):
             get_method("unknown")
+
+    def test_evaluation_dispatch_from_checkpoint(self):
+        for name in METHODS:
+            with self.subTest(name=name), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _, cfg, _ = parse(["--method", name, "--gamma", "0.5", "--save-model"])
+                state = {"text": "stub"}
+                checkpoint = {"method": name, "train": vars(cfg), "state_dict": state}
+                seen = []
+
+                def run(args, data, restored, runs):
+                    self.assertIs(restored, state)
+                    for gamma, folder, loader, metrics in runs:
+                        self.assertIsNone(loader)
+                        seen.append((args.method, gamma))
+                        predictions = {
+                            d: {"labels": np.array([0]), "preds": np.array([0])} for d in DOMAINS
+                        }
+                        yield gamma, None, predictions, metrics
+
+                with (
+                    patch("torch.load", return_value=checkpoint) as load,
+                    patch("torch.save") as save,
+                    patch("data.officehome.load_splits", return_value=({}, {}, [])),
+                    patch("data.dataloader.DomainUnlearningDataLoader") as dataset,
+                    patch.dict(METHODS, {name: run}),
+                ):
+                    (root / "office_home_dg").mkdir()
+                    dataset.return_value.split.return_value = ([], [], {})
+                    main(
+                        [
+                            "--model",
+                            __file__,
+                            "--evaluation",
+                            "--data",
+                            tmp,
+                            "--device",
+                            "cpu",
+                            "--weights",
+                            __file__,
+                            "--output",
+                            str(root / "metrics"),
+                        ]
+                    )
+                    load.assert_called_once_with(
+                        Path(__file__), map_location="cpu", weights_only=True
+                    )
+                    save.assert_not_called()
+                    dataset.return_value.training.assert_not_called()
+                self.assertEqual(seen, [(name, 0.5)])
+
+    def test_invalid_checkpoint_cannot_start_training(self):
+        args, _, _ = parse(["--model", __file__, "--evaluation"])
+        for checkpoint in (
+            {},
+            {"method": "other"},
+            {"method": "ovdu", "train": {}, "state_dict": None},
+        ):
+            with patch("torch.load", return_value=checkpoint), self.assertRaises(ValueError):
+                load_checkpoint(args)
 
     def test_missing_weights(self):
         with TemporaryDirectory() as tmp:
@@ -61,7 +121,8 @@ class RegistryTests(unittest.TestCase):
         with (
             TemporaryDirectory() as tmp,
             patch.dict(METHODS, {"ovdu": run}),
-            patch("method.data.OfficeHome") as dataset,
+            patch("data.officehome.load_splits", return_value=({}, {}, [])),
+            patch("data.dataloader.DomainUnlearningDataLoader") as dataset,
         ):
             (Path(tmp) / "office_home_dg").mkdir()
             dataset.return_value.training.return_value = (None, {})
@@ -85,6 +146,7 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(seen, [("ovdu", 0.25)])
             self.assertEqual(len(list(Path(tmp).rglob("metrics.json"))), 1)
             self.assertFalse(list(Path(tmp).rglob("*.pt")))
+            self.assertFalse(list(Path(tmp).rglob("checkpoints_step_*.py")))
 
 
 class EvaluationTests(unittest.TestCase):

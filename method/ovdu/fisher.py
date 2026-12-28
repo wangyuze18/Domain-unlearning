@@ -6,8 +6,6 @@ from itertools import islice, tee
 import torch
 import torch.nn.functional as F
 
-from officehome import DOMAINS
-
 
 def compute_fisher(model, batches, text, device):
     """Average squared CE gradients over up to ten batches, accumulating on CPU."""
@@ -47,15 +45,14 @@ def fisher_mask(model, forget, retain, text, threshold, device):
 
 
 @contextmanager
-def fisher_views(loader, forget):
+def fisher_views(loader):
     """Read the paired loader once without cycling either side for the Fisher pass."""
-    targets = torch.tensor([DOMAINS.index(d) for d in forget])
     sampler = loader.batch_sampler
     state = loader.generator.get_state()
 
     def split_batches():
         for step, batch in enumerate(loader):
-            mask = torch.isin(batch["domain"], targets)
+            mask = batch["forget"]
             images, labels = batch["img"], batch["label"]
             pair = {}
             if step < len(sampler.forget):
