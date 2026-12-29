@@ -1,8 +1,8 @@
-"""Shared domain unlearning splits, few-shot support and paired PyTorch loaders."""
+"""Shared domain unlearning data, full or few-shot data and paired PyTorch loaders."""
 
 import random
 import warnings
-from collections import Counter, defaultdict
+from collections import defaultdict
 from itertools import cycle
 
 import numpy as np
@@ -11,40 +11,10 @@ from PIL import Image
 from torch.utils.data import BatchSampler, DataLoader, Dataset, SubsetRandomSampler
 
 
-def split_rows(rows, seed, test_fraction, *, duplicates=None, previous_test=None):
-    """Keep exact image duplicates together, even across domains and classes."""
-    if not 0 < test_fraction < 1:
-        raise ValueError("test_fraction must be between zero and one")
-    rng = random.Random(seed)
-    cells = defaultdict(set)
-    counts = Counter()
-    duplicates = duplicates or {}
-    for r in rows:
-        image = duplicates.get(r["name"], r["name"])
-        cells[r["d"], r["y"]].add(image)
-        counts[image] += 1
-    # Reserve exact duplicates for training to avoid crossing the split boundary.
-    test = set()
-    for cell, values in sorted(cells.items()):
-        candidates = sorted(name for name in values if counts[name] == 1)
-        n = max(1, round(len(values) * test_fraction))
-        n = min(n, len(candidates), len(values) - 1)
-        if n < 1:
-            raise ValueError(f"Insufficient unique samples for {cell}")
-        if previous_test is None:
-            test.update(rng.sample(candidates, n))
-        else:
-            selected = previous_test.intersection(candidates)
-            if len(selected) != n:
-                raise ValueError(f"Existing split differs for {cell}. Use a new --out.")
-            test.update(selected)
-    for r in rows:
-        r["test"] = r["name"] in test
-    return rows
-
-
 def sample_support(train, shots, seed):
-    """Sample once in fixed domain order, independent of the forget set and gamma."""
+    """Keep all training images or sample once per domain and class."""
+    if shots == "all":
+        return train
     rng = random.Random(seed)
     support = {}
     for domain, samples in train.items():
@@ -98,7 +68,7 @@ class PairedBatches:
 
 
 class DomainUnlearningDataLoader:
-    """Build a shared train/test protocol from domain-indexed image samples."""
+    """Keep a fixed, complete evaluation set independent of few-shot training support."""
 
     def __init__(self, dataset, cfg, test):
         from open_clip import image_transform
@@ -108,19 +78,18 @@ class DomainUnlearningDataLoader:
         self.domains = tuple(dataset.domains)
         if len(self.domains) != len(set(self.domains)):
             raise ValueError("Each domain must have a unique name")
-        if set(dataset.train) != set(self.domains) or set(dataset.val) != set(self.domains):
-            raise ValueError("Both splits must contain the declared domains")
+        if set(dataset.train) != set(self.domains):
+            raise ValueError("Training samples must cover the declared domains")
         forget = forget_domains(cfg.forget, self.domains)
         self.forget_ids = {self.domains.index(d) for d in forget}
         self.others = [d for d in self.domains if d not in forget]
         self.classnames = dataset.classnames
-        self.val = dataset.val
         self.cfg = cfg
         self.split_seed = getattr(dataset, "split_seed", None)
         if self.split_seed is not None and self.split_seed != cfg.seed:
             warnings.warn(
                 f"Using existing data split (seed {self.split_seed}) with run seed {cfg.seed}. "
-                "Prepare a new split to change the split seed."
+                "This is the original split of a legacy checkpoint."
             )
         train = {d: dataset.train[d] for d in self.domains}
         self.support = sample_support(train, cfg.shots, cfg.seed)
@@ -128,13 +97,13 @@ class DomainUnlearningDataLoader:
         # Only checkpoints from before the global seed setting have class_seed.
         random.Random(getattr(cfg, "class_seed", cfg.seed)).shuffle(self.class_order)
         self.transform = image_transform(224, is_train=False)
-        rows = [
-            (path, label, index)
-            for index, domain in enumerate(self.domains)
-            for path, label in self.val[domain]
+        # The adapters merge all source splits. Never filter this list by shots or gamma.
+        self.eval_counts = {d: len(samples) for d, samples in train.items()}
+        evaluation = [
+            (path, label, i) for i, d in enumerate(self.domains) for path, label in train[d]
         ]
         self.test_loader = DataLoader(
-            DomainImages(rows, self.transform),
+            DomainImages(evaluation, self.transform),
             batch_size=test.batch_size,
             generator=torch.Generator().manual_seed(cfg.seed),
             num_workers=test.num_workers,
@@ -142,19 +111,18 @@ class DomainUnlearningDataLoader:
         )
 
     def split(self, gamma):
-        """Select the seen classes and both support sets without building a training loader."""
+        """Restrict the training examples to the selected classes, then group by domain."""
         n_seen = max(1, round(len(self.class_order) * gamma))
         seen = set(self.class_order[:n_seen])
         forget, retain = [], []
         for index, domain in enumerate(self.domains):
-            side = forget if index in self.forget_ids else retain
-            side.extend(
+            selected = [
                 (path, label, index) for path, label in self.support[domain] if label in seen
-            )
-        if not forget or not retain:
-            raise ValueError(
-                "Both forget and retain sets must contain samples for the seen classes"
-            )
+            ]
+            if not selected:
+                raise ValueError(f"No training samples for {domain} among the selected classes")
+            side = forget if index in self.forget_ids else retain
+            side.extend(selected)
         return (
             forget,
             retain,
@@ -162,6 +130,9 @@ class DomainUnlearningDataLoader:
                 "seen": sorted(seen),
                 "heldout": sorted(self.class_order[n_seen:]),
                 "split_seed": self.split_seed,
+                "evaluation_set": "all",
+                "n_evaluation": len(self.test_loader.dataset),
+                "evaluation_counts": self.eval_counts,
                 "n_forget": len(forget),
                 "n_retain": len(retain),
             },
@@ -181,11 +152,16 @@ class DomainUnlearningDataLoader:
         return loader, metadata
 
     def predictions(self, preds, labels):
-        """The sequential test loader visits all classes in domain order."""
+        """Slice the exact domain-ordered evaluation pass and reject incomplete output."""
+        rows = self.test_loader.dataset.samples
+        if len(preds) != len(rows) or len(labels) != len(rows):
+            raise ValueError("Prediction count does not match the evaluation set")
+        if any(y != target for (_, target, _), y in zip(rows, labels)):
+            raise ValueError("Labels do not match the evaluation sample order")
         outputs = {}
         start = 0
         for domain in self.domains:
-            end = start + len(self.val[domain])
+            end = start + self.eval_counts[domain]
             outputs[domain] = {
                 "preds": np.asarray(preds[start:end]),
                 "labels": np.asarray(labels[start:end]),

@@ -1,4 +1,4 @@
-"""Train or evaluate ADU, OVDU and LUR on Office-Home."""
+"""Train or evaluate domain unlearning methods on registered image datasets."""
 
 import argparse
 import math
@@ -10,10 +10,14 @@ import numpy as np
 import yaml
 
 from data.common import CONFIG, atomic_json, default_seed, forget_domains, validate_seed
+from data.mini_domainnet import MiniDomainNet
 from data.officehome import OfficeHome
+from data.pacs import PACS
 from method import METHODS, get_method
+from method.ovdu import BASE_MODEL, LARGE_MODEL
 
 DEFAULT_WEIGHTS = Path("pretrain/clip-ViT-B-16/ViT-B-16.pt")
+DATASETS = {"officehome": OfficeHome, "mini_domainnet": MiniDomainNet, "pacs": PACS}
 FRACTIONS = (0.25, 0.5, 0.75, 1.0)
 PAPER_SETTINGS = {
     "adu": {
@@ -26,14 +30,15 @@ PAPER_SETTINGS = {
         "batch_size": (64,),
         "domainloss_weight": (30,),
         "mmd_weight": (10,),
-        "shots": (1, 2, 4, 8, 16),
+        "shots": ("all", 1, 2, 4, 8, 16),
     },
     "ovdu": {
+        "model": (BASE_MODEL, LARGE_MODEL),
         "epochs": (10,),
         "lr": (1e-5,),
         "batch_size": (64,),
         "weight_decay": (0.01,),
-        "shots": (1, 4, 8),
+        "shots": ("all", 1, 4, 8),
         "lambda_pref": (0.5, 1, 2, 5),
         "m_confuse": (0.3, 0.5, 0.75),
         "fisher_threshold": (None, 0.15, 0.3, 0.5, 0.7),
@@ -43,6 +48,10 @@ PAPER_SETTINGS = {
 
 def read_config(path):
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def parse_shots(value):
+    return "all" if value == "all" else int(value)
 
 
 def seed_everything(seed):
@@ -78,10 +87,12 @@ def parse(argv=None):
     p.add_argument("--output", type=Path, help="directory for evaluation results")
     p.add_argument("--device", default="cuda", help="cuda, cuda:0, cuda:1 or cpu (OVDU/LUR)")
     group = p.add_argument_group("training overrides", argument_default=argparse.SUPPRESS)
+    group.add_argument("--dataset", choices=tuple(DATASETS), help="default: officehome")
+    group.add_argument("--forget", nargs="+", help="domains to forget jointly")
     group.add_argument(
-        "--forget", nargs="+", choices=OfficeHome.domains, help="domains to forget jointly"
+        "--shots", type=parse_shots, metavar="N|all",
+        help="use all training images or N images per domain and seen class",
     )
-    group.add_argument("--shots", type=int, help="images per domain and seen class")
     group.add_argument("--seed", type=int, help="global seed (default from config/global.yaml)")
     group.add_argument("--gamma", "--class-fraction", type=float, nargs="+", choices=FRACTIONS)
     group.add_argument("--save-model", action=argparse.BooleanOptionalAction)
@@ -101,7 +112,7 @@ def parse(argv=None):
     if args.evaluation != (args.model is not None):
         p.error("use --model PATH and --evaluation together")
     lur_keys = ("alpha", "lambda_f", "first_order")
-    keys = ("forget", "shots", "seed", "gamma", "save_model", *lur_keys)
+    keys = ("dataset", "forget", "shots", "seed", "gamma", "save_model", *lur_keys)
     overrides = {k: vars(args)[k] for k in keys if k in vars(args)}
     if args.evaluation:
         if overrides or args.config:
@@ -119,7 +130,10 @@ def parse(argv=None):
         test = test_settings(args)
     except ValueError as exc:
         p.error(str(exc))
-    settings = {"seed": default_seed(), **read_config(root / "train.yaml")}
+    settings = {
+        "dataset": "officehome", "seed": default_seed(), "evaluation_set": "all",
+        **read_config(root / "train.yaml"),
+    }
     custom = read_config(args.config) if args.config else {}
     if not isinstance(custom, dict):
         p.error("expected a mapping of training settings")
@@ -129,19 +143,28 @@ def parse(argv=None):
         p.error(f"unknown training settings: {', '.join(map(str, unknown))}")
     settings.update(custom)
     settings.update(overrides)
+    if settings["evaluation_set"] != "all":
+        p.error("evaluation always covers every image; remove the old evaluation_set setting")
+    if not isinstance(settings["dataset"], str) or settings["dataset"] not in DATASETS:
+        p.error(f"dataset must be one of {tuple(DATASETS)}")
+    domains = DATASETS[settings["dataset"]].domains
+    if "forget" not in overrides and "forget" not in custom and settings["forget"] == ["art"]:
+        settings["forget"] = [domains[0]]
     for key, choices in PAPER_SETTINGS.get(args.method, {}).items():
         if isinstance(settings[key], bool) or settings[key] not in choices:
             p.error(f"{args.method} {key} must be one of {choices}")
     cfg = argparse.Namespace(**settings)
     try:
         validate_seed(cfg.seed)
-        cfg.forget = forget_domains(cfg.forget, OfficeHome.domains)
+        cfg.forget = forget_domains(cfg.forget, domains)
     except ValueError as exc:
         p.error(str(exc))
-    if any(type(settings[k]) is not int for k in ("shots", "epochs", "batch_size", "num_workers")):
-        p.error("shots, epochs, batch size and number of workers must be integers")
-    if min(cfg.shots, cfg.epochs, cfg.batch_size) < 1 or cfg.num_workers < 0:
-        p.error("shots, epochs and batch size must be positive, workers nonnegative")
+    if cfg.shots != "all" and (type(cfg.shots) is not int or cfg.shots < 1):
+        p.error("shots must be 'all' or a positive integer")
+    if any(type(settings[k]) is not int for k in ("epochs", "batch_size", "num_workers")):
+        p.error("epochs, batch size and number of workers must be integers")
+    if min(cfg.epochs, cfg.batch_size) < 1 or cfg.num_workers < 0:
+        p.error("epochs and batch size must be positive, workers nonnegative")
     if args.method == "lur":
         for key in ("lr", "alpha", "lambda_f", "momentum"):
             value = settings[key]
@@ -177,7 +200,16 @@ def load_checkpoint(args):
     if not isinstance(saved.get("train"), dict) or not isinstance(saved.get("state_dict"), dict):
         raise ValueError("Checkpoint must contain train and state_dict")
     cfg = argparse.Namespace(**saved["train"])
-    cfg.forget = forget_domains(cfg.forget, OfficeHome.domains)
+    cfg.dataset = getattr(cfg, "dataset", "officehome")
+    if args.method == "ovdu":
+        cfg.model = getattr(cfg, "model", BASE_MODEL)
+        if cfg.model not in PAPER_SETTINGS["ovdu"]["model"]:
+            raise ValueError("Unknown OVDU model in checkpoint")
+    # Retesting also covers all images, regardless of a checkpoint's historical protocol.
+    cfg.evaluation_set = "all"
+    if cfg.dataset not in DATASETS:
+        raise ValueError("Unknown dataset in checkpoint")
+    cfg.forget = forget_domains(cfg.forget, DATASETS[cfg.dataset].domains)
     state = saved["state_dict"]
     if args.method == "adu" and "text" not in state:
         raise ValueError("This ADU checkpoint predates the fixed text template. Retrain ADU.")
@@ -187,8 +219,11 @@ def load_checkpoint(args):
 def output_folders(args, cfg):
     if args.evaluation and args.output:
         return {cfg.gamma[0]: args.output}
+    default_root = Path("outputs")
+    if cfg.dataset != "officehome":
+        default_root /= cfg.dataset
     base = (
-        (args.output or Path("outputs"))
+        (args.output or default_root)
         / args.method
         / "+".join(cfg.forget)
         / f"n{cfg.shots}_seed{cfg.seed}"
@@ -265,7 +300,8 @@ def main(argv=None):
     from data.dataloader import DomainUnlearningDataLoader
 
     seed_everything(cfg.seed)
-    data = DomainUnlearningDataLoader(OfficeHome(args.data), cfg, test)
+    dataset = DATASETS[cfg.dataset](args.data)
+    data = DomainUnlearningDataLoader(dataset, cfg, test)
     run = get_method(args.method)
 
     for folder in folders.values():

@@ -13,35 +13,17 @@ import numpy as np
 import yaml
 
 from data.common import default_seed
-from data.dataloader import split_rows
 from data.officehome import DOMAINS, parse_name, prepare
 from main import checkpoint_path, output_folders, parse, save_run
 from summarize import rows, scores
 
 
 class ProtocolTests(unittest.TestCase):
-    def test_split(self):
+    def test_source_domain_names(self):
         self.assertEqual(parse_name("folder/Real World/Alarm_Clock/xxx.jpg"), (3, "Alarm_Clock"))
-        data = [
-            {"d": d, "y": c, "name": f"{d}/{c}/{i}"}
-            for d in range(4)
-            for c in range(65)
-            for i in range(6)
-        ]
-        data.append({"d": 2, "y": 18, "name": "duplicate"})
-        duplicates = {"duplicate": "0/0/1"}
-        split_rows(data, default_seed(), 0.2, duplicates=duplicates)
-        train, test = ([r for r in data if r["test"] == flag] for flag in (False, True))
-        self.assertTrue({"duplicate", "0/0/1"} <= {r["name"] for r in train})
-        for part in (train, test):
-            self.assertEqual(len({(r["d"], r["y"]) for r in part}), 260)
-        original = [r["test"] for r in data]
-        split_rows(data, 11, 0.2, duplicates=duplicates)
-        self.assertNotEqual(original, [r["test"] for r in data])
-        split_rows(data, default_seed(), 0.2, duplicates=duplicates)
-        self.assertEqual(original, [r["test"] for r in data])
+        self.assertEqual(parse_name("Art/Key/xyz.jpg"), (0, "Key"))
 
-    def test_prepare_repacked_dataset_and_reuse_split(self):
+    def test_prepare_repacked_dataset_and_reuse_all_images(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             archive = root / "repacked.zip"
@@ -56,26 +38,18 @@ class ProtocolTests(unittest.TestCase):
             prepare(archive, root, seed=7)
             manifest = root / "manifest.json"
             saved = json.loads(manifest.read_text())
-            self.assertEqual(set(saved), {"seed", "test_fraction", "domains", "classes", "rows"})
+            self.assertEqual(set(saved), {"domains", "classes", "rows"})
             rows = saved["rows"]
             self.assertEqual(len(rows), 781)
-            self.assertEqual(sum(row["test"] for row in rows), 260)
-            self.assertEqual(set(rows[0]), {"d", "y", "name", "test"})
-            self.assertFalse(rows[0]["test"])
-            self.assertFalse(next(r["test"] for r in rows if r["name"].endswith("copy.png")))
-            # An earlier run may have used a different ordering of the same candidates.
-            for row in rows[1:3]:
-                row["test"] = not row["test"]
-                src = "train" if row["test"] else "val"
-                dst = "val" if row["test"] else "train"
-                folder = root / "office_home_dg" / "art"
-                path = Path("class_00") / Path(row["name"]).name
-                (folder / src / path).rename(folder / dst / path)
-            manifest.write_text(json.dumps(saved))
-            prepare(archive, root, seed=7)
+            self.assertEqual(set(rows[0]), {"d", "y", "name"})
+            images = root / "office_home_dg"
+            self.assertTrue((images / "clipart" / "class_01" / "copy.png").is_file())
+            self.assertFalse((images / "art" / "val").exists())
+            self.assertFalse((images / "art" / "train").exists())
+            prepare(archive, root, seed=42)
             self.assertEqual(json.loads(manifest.read_text()), saved)
 
-    def test_official_defaults(self):
+    def test_eight_shot_training_defaults(self):
         _, adu, test = parse(["--method", "adu"])
         self.assertEqual((adu.epochs, adu.shots, adu.batch_size, test.batch_size), (50, 8, 64, 64))
         self.assertEqual((adu.lr, adu.domainloss_weight, adu.mmd_weight), (0.0025, 30, 10))
@@ -85,16 +59,32 @@ class ProtocolTests(unittest.TestCase):
         )
         args, ovdu, test = parse(["--method", "ovdu"])
         self.assertEqual((ovdu.epochs, ovdu.shots, ovdu.lr, test.batch_size), (10, 8, 1e-5, 64))
+        self.assertEqual(ovdu.model, "ViT-B-16-quickgelu")
         self.assertEqual(
             (ovdu.lambda_pref, ovdu.m_confuse, ovdu.fisher_threshold), (0.5, 0.3, None)
         )
-        self.assertEqual((default_seed(), adu.seed, ovdu.seed), (0, 0, 0))
+        self.assertEqual((default_seed(), adu.seed, ovdu.seed), (42, 42, 42))
         self.assertEqual(adu.gamma, ovdu.gamma)
         for cfg in (adu, ovdu):
             self.assertEqual(cfg.forget, ["art"])
+            self.assertEqual(cfg.evaluation_set, "all")
             self.assertNotIn("class_seed", vars(cfg))
         self.assertEqual(list(output_folders(args, ovdu)), [0.25, 0.5, 0.75, 1.0])
         self.assertFalse(adu.save_model or ovdu.save_model)
+
+    def test_all_and_few_shot_configs(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.yaml"
+            path.write_text("shots: 8\ngamma: [0.25, 0.5, 0.75, 1.0]\n")
+            for method in ("adu", "ovdu"):
+                argv = ["--method", method, "--config", str(path)]
+                args, few, _ = parse(argv)
+                self.assertEqual(few.shots, 8)
+                self.assertEqual(list(output_folders(args, few)), [0.25, 0.5, 0.75, 1.0])
+                args, full, _ = parse(argv + ["--shots", "all", "--gamma", "1"])
+                self.assertEqual(full.shots, "all")
+                self.assertEqual(full.gamma, [1.0])
+                self.assertNotEqual(output_folders(args, full)[1], output_folders(args, few)[1])
 
     def test_config_overrides(self):
         with TemporaryDirectory() as tmp:
@@ -216,7 +206,7 @@ class ProtocolTests(unittest.TestCase):
             path = checkpoint_path(args, cfg, history)
             self.assertEqual(path.parts[:2], ("models", method))
             self.assertEqual(len(path.parts), 4)
-            self.assertTrue(path.parts[2].startswith("art+product_n8_seed0_cf0.25_"))
+            self.assertTrue(path.parts[2].startswith("art+product_n8_seed42_cf0.25_"))
             self.assertIn(f"lr-{cfg.lr}", path.parts[2])
             self.assertEqual(path.name, "checkpoints_step_10.py")
             cfg.gamma = [1.0]
@@ -256,7 +246,7 @@ class ProtocolTests(unittest.TestCase):
     def test_no_save_and_summary(self):
         preds = {d: {"preds": np.array([0, 1]), "labels": np.array([0, 0])} for d in DOMAINS}
         with TemporaryDirectory() as tmp:
-            args, cfg, test = parse(["--method", "adu", "--output", tmp])
+            args, cfg, test = parse(["--method", "adu", "--gamma", "1", "--output", tmp])
             folder = output_folders(args, cfg)[1.0]
             folder.mkdir(parents=True)
             # A model without state_dict proves the no-save path never requests the weights.
@@ -299,6 +289,8 @@ class ProtocolTests(unittest.TestCase):
             ["--model", __file__, "--evaluation", "--save-model"],
             ["--method", "joint"],
             ["--method", "adu", "--shots", "-1"],
+            ["--method", "adu", "--shots", "0"],
+            ["--method", "ovdu", "--shots", "everything"],
             ["--method", "adu", "--forget", "art", "art"],
             ["--method", "ovdu", "--forget", *DOMAINS],
             ["--method", "ovdu", "--shots", "2"],

@@ -1,2 +1,2 @@
-# Shared by officehome.py and all training methods. Override for one run with --seed.
-seed: 0
+# Default for sampling, training and evaluation. Override with --seed.
+seed: 42

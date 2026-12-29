@@ -6,6 +6,8 @@ from itertools import islice, tee
 import torch
 import torch.nn.functional as F
 
+from method.ovdu import BASE_MODEL, LARGE_MODEL
+
 
 def compute_fisher(model, batches, text, device):
     """Average squared CE gradients over up to ten batches, accumulating on CPU."""
@@ -84,7 +86,26 @@ def fisher_views(loader):
         loader.generator.set_state(state)
 
 
-def fisher_threshold(train):
+def fisher_threshold(train, gamma=None):
+    """Resolve the author's single-domain default for the active class fraction."""
     if train.fisher_threshold is not None:
         return train.fisher_threshold
-    return 0.15 if train.forget == ["real_world"] else 0.3
+    if len(train.forget) != 1:
+        return 0.3  # Project convention for one joint mask across multiple domains.
+    domain = train.forget[0]
+    dataset = getattr(train, "dataset", "officehome")
+    if dataset == "pacs":
+        return 0.15 if domain == "photo" else 0.3
+    if dataset == "officehome":
+        return 0.15 if domain == "real_world" else 0.3
+
+    # Mini-DomainNet. A sweep must pass its current fraction, never the first one.
+    if gamma is None:
+        if len(train.gamma) != 1:
+            raise ValueError("Pass the current gamma when sweeping class fractions")
+        gamma = train.gamma[0]
+    if gamma == 0.25:
+        return 0.3
+    if getattr(train, "model", BASE_MODEL) == LARGE_MODEL:
+        return 0.15 if domain == "real" else 0.3
+    return 0.3 if domain == "real" else 0.5
