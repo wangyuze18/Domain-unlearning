@@ -1,4 +1,4 @@
-"""Compute the LUR gradient in chunks without changing the logical batch."""
+"""分块计算 LUR 的完整二阶梯度，避免同时保留整批 ViT 的反向计算图。"""
 
 from contextlib import nullcontext
 
@@ -9,7 +9,8 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 
 def _chunks(images, labels, domains, chunk):
-    # A domain may span several chunks. Count it over the entire side of the batch.
+    # 同一侧有 D 个域，域 d 有 n_d 张图。每张图权重为 1/(D*n_d)。
+    # 先在整个逻辑批次统计，再切块，避免跨块的域或尾块被重复加权。
     if not len(labels):
         raise ValueError("LUR needs both forget and retain samples in each batch")
     unique, ids, counts = torch.unique(domains, return_inverse=True, return_counts=True)
@@ -21,6 +22,7 @@ def _summed_grad(model, named, side, chunk, *, retain):
     losses = []
     grads = None
     params = tuple(named.values())
+    # 保留侧在重算时需要二阶反传，前后都使用支持二阶求导的数学注意力内核。
     with sdpa_kernel(SDPBackend.MATH) if retain else nullcontext():
         for images, labels, weights in _chunks(*side, chunk):
             logits = model(images) if retain else functional_call(model, named, (images,))
@@ -35,18 +37,15 @@ def _summed_grad(model, named, side, chunk, *, retain):
     return torch.stack(losses).sum(), grads
 
 
-def full_gradient(
-    model, images, labels, domains, forget, alpha, lambda_f, chunk, *, first_order=False
-):
-    """Return detached [R, F, R - lambda_f * F] and gradients in visual parameter order."""
+def full_gradient(model, images, labels, domains, forget, alpha, lambda_f, chunk):
+    """R、F 为保留和遗忘交叉熵。目标为 R(θ) − λ F(θ − α∇R(θ))。"""
     named = dict(model.visual.named_parameters(prefix="visual"))
     params = tuple(named.values())
     retain = images[~forget], labels[~forget], domains[~forget]
     erase = images[forget], labels[forget], domains[forget]
     loss_r, grad_r = _summed_grad(model, named, retain, chunk, retain=True)
 
-    # Treat the virtual weights as leaves. The Hessian term below accounts for
-    # their dependence on the original weights without retaining all activations.
+    # 用保留梯度构造临时权重 θ′。把它当叶子求 v=∇F(θ′)，原模型参数保持不变。
     with torch.no_grad():
         fast = {
             key: torch.add(param, grad, alpha=-alpha).requires_grad_(True)
@@ -55,12 +54,9 @@ def full_gradient(
     loss_f, vector = _summed_grad(model, fast, erase, chunk, retain=False)
     del fast
     losses = torch.stack([loss_r, loss_f, loss_r - lambda_f * loss_f])
-    if first_order or not alpha:
-        torch._foreach_add_(grad_r, vector, alpha=-lambda_f)
-        return losses, grad_r
 
-    # With v = grad F(theta'), the outer gradient is grad R - lambda_f v
-    # + alpha lambda_f H_R v. Recompute grad R and its Hessian product together.
+    # 链式法则给出 ∇R − λv + αλ H_R v。先放入 −λv，再逐块累加另外两项。
+    # 只在保留侧重建二阶图。将 (1, αλv) 传给 autograd 即可求和，无需构造 Hessian。
     del grad_r
     with torch.no_grad():
         grads = list(torch._foreach_mul(vector, -lambda_f))

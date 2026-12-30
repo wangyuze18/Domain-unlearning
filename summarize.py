@@ -1,4 +1,4 @@
-"""Summarize complete training runs, including runs without saved weights."""
+"""按实验的样本加权口径汇总 F↓、R↑ 和 HM↑，可按遗忘域数量分组。"""
 
 import argparse
 import csv
@@ -8,114 +8,81 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import mean
 
+import numpy as np
+
 from data.common import forget_domains
+from method.evaluation import pooled_metrics
 
 
-def harmonic(erasure, retain):
-    """Harmonic mean of forget error and retain accuracy, both in percent."""
-    return 2 * erasure * retain / (erasure + retain) if erasure + retain else 0.0
+def read_scores(path, report, forget):
+    # 新结果直接读全精度指标。旧结果用逐图预测复算，不能把域均值当作样本均值。
+    pooled = report.get("metrics", {}).get("pooled")
+    if pooled is None:
+        predictions = path.with_name("predictions.npz")
+        if not predictions.is_file():
+            raise FileNotFoundError(f"Missing both metrics.pooled and {predictions}")
+        with np.load(predictions, allow_pickle=False) as arrays:
+            blocks = {
+                d: {"preds": arrays[f"{d}_preds"], "labels": arrays[f"{d}_labels"]}
+                for d in report["accuracy"]
+            }
+        pooled = pooled_metrics(blocks, forget)
+    return pooled["F"], pooled["R"], pooled["HM"]
 
 
-def scores(accuracy, forget):
-    domains = forget_domains(forget, tuple(accuracy))
-    f = mean(accuracy[d] for d in domains)
-    r = mean(v for d, v in accuracy.items() if d not in domains)
-    return f, r, harmonic(100 - f, r)
-
-
-def adu_scores(path, report):
-    """Compute ADU's For, Mem and H by pooling samples within each side."""
-    import numpy as np
-
-    predictions = path.with_name("predictions.npz")
-    if not predictions.exists():
-        metrics = report.get("metrics", {})
-        if report["method"] == "adu" and {"F", "A", "H"} <= metrics.keys():
-            return metrics["F"], metrics["A"], metrics["H"]
-        raise FileNotFoundError(f"ADU sample weighting requires {predictions}")
-    domains = tuple(report["accuracy"])
-    forget = forget_domains(report["train"]["forget"], domains)
-    retain = [d for d in domains if d not in forget]
-    with np.load(predictions, allow_pickle=False) as data:
-        def pooled(selected):
-            correct = total = 0
-            for domain in selected:
-                preds, labels = data[f"{domain}_preds"], data[f"{domain}_labels"]
-                if preds.shape != labels.shape or labels.ndim != 1 or not labels.size:
-                    raise ValueError(f"Inconsistent predictions for {domain} in {predictions}")
-                correct += int(np.count_nonzero(preds == labels))
-                total += labels.size
-            return 100 * correct / total
-
-        error, mem = 100 - pooled(forget), pooled(retain)
-    return error, mem, harmonic(error, mem)
-
-
-def dataset_rows(root, protocol="ovdu"):
-    """Accept a single run root or a parent with one subdirectory per dataset."""
+def dataset_rows(root):
+    """兼容直接指定的输出目录和按数据集组织的上级目录。"""
     pattern = "*/*/n*_seed*/cf*/metrics.json"
-    evaluation_sets = set()
     for path in sorted([*root.glob(pattern), *root.glob("*/" + pattern)]):
         report = json.loads(path.read_text(encoding="utf-8"))
         cfg = report["train"]
-        evaluation_sets.add(cfg.get("evaluation_set", "holdout"))
-        if len(evaluation_sets) > 1:
-            raise ValueError("Summarize different evaluation sets in separate roots")
-        metrics = (
-            adu_scores(path, report) if protocol == "adu"
-            else scores(report["accuracy"], cfg["forget"])
-        )
-        yield cfg.get("dataset", "officehome"), [
+        if cfg.get("evaluation_set", "all") != "all":
+            raise ValueError(f"Expected full-image evaluation in {path}")
+        forget = forget_domains(cfg["forget"], tuple(report["accuracy"]))
+        yield [
+            cfg.get("dataset", "officehome"),
             report["method"],
-            "+".join(forget_domains(cfg["forget"], tuple(report["accuracy"]))),
+            "+".join(forget),
             cfg["shots"],
             cfg["seed"],
-            cfg.get("gamma", [1])[0],
+            cfg.get("gamma", [1.0])[0],
             cfg["epochs"],
-            *metrics,
+            *read_scores(path, report, forget),
         ]
 
 
-def rows(root):
-    """Keep the original per-run Python interface."""
-    for _, row in dataset_rows(root):
-        yield row
-
-
-def grouped_rows(root, protocol="ovdu"):
-    """OVDU A.2 aggregates accuracies before HM. ADU averages per-task H."""
-    if protocol not in ("ovdu", "adu", "mean-task"):
-        raise ValueError(f"Unknown aggregation protocol: {protocol}")
+def grouped_rows(root):
     groups = defaultdict(dict)
-    for dataset, row in dataset_rows(root, protocol):
-        method, forget, shots, seed, gamma, epochs, *metrics = row
+    for dataset, method, forget, shots, seed, gamma, epochs, *scores in dataset_rows(root):
         domains = tuple(sorted(forget.split("+")))
         key = dataset, method, len(domains), shots, seed, gamma, epochs
         if domains in groups[key]:
             raise ValueError(f"Duplicate result for {key}: {forget}")
-        groups[key][domains] = metrics
+        groups[key][domains] = scores
+
+    # 每个域组合已经独立计算过 HM。三列分别等权平均，最后才对显示值取舍入。
     for key, tasks in groups.items():
-        f, r, mean_h = (mean(values) for values in zip(*tasks.values()))
-        h = harmonic(100 - f, r) if protocol == "ovdu" else mean_h
-        yield [*key, len(tasks), f, r, h]
+        yield [*key, len(tasks), *(mean(values) for values in zip(*tasks.values()))]
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("root", type=Path, nargs="?", default=Path("outputs"))
-    p.add_argument("--by-size", action="store_true", help="average over forget sets of equal size")
-    p.add_argument(
-        "--protocol", choices=("ovdu", "adu", "mean-task"), default="ovdu",
-        help="OVDU Appendix A.2 (default), sample-weighted ADU, or legacy mean of domain-balanced HMs",
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path, nargs="?", default=Path("outputs"))
+    parser.add_argument(
+        "--by-size", action="store_true", help="average over equal-size forget sets"
     )
-    args = p.parse_args()
-    names = ["For", "Mem", "H"] if args.protocol == "adu" else ["F", "R", "HM"]
+    args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
+    columns = [
+        "dataset",
+        "method",
+        "size" if args.by_size else "forget",
+        "shots",
+        "seed",
+        "gamma",
+        "epochs",
+    ]
     if args.by_size:
-        writer.writerow(["dataset", "method", "size", "shots", "seed", "gamma", "epochs",
-                         "tasks", *names])
-        writer.writerows(grouped_rows(args.root, args.protocol))
-    else:
-        writer.writerow(["dataset", "method", "forget", "shots", "seed", "gamma", "epochs",
-                         *names])
-        writer.writerows([dataset, *row] for dataset, row in dataset_rows(args.root, args.protocol))
+        columns.append("tasks")
+    writer.writerow([*columns, "F", "R", "HM"])
+    writer.writerows(grouped_rows(args.root) if args.by_size else dataset_rows(args.root))

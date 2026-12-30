@@ -4,6 +4,19 @@ from collections import defaultdict
 
 import torch
 
+from method.evaluation import evaluate
+
+
+def visual_runs(model, runs, cfg):
+    """OVDU 和 LUR 只更新视觉塔。每档 γ 都从同一初始权重开始。"""
+    initial = None
+    if len(cfg.gamma) > 1:
+        initial = {k: v.to("cpu", copy=True) for k, v in model.visual.state_dict().items()}
+    for run in runs:
+        if initial is not None:
+            model.visual.load_state_dict(initial)
+        yield run
+
 
 def train_epochs(model, loader, cfg, device, optimizer, objective, *, scheduler=None, masks=()):
     """Each objective returns scalar loss terms with L_total as the backward target."""
@@ -18,7 +31,7 @@ def train_epochs(model, loader, cfg, device, optimizer, objective, *, scheduler=
             domains = batch["domain"].to(device)
             forget = batch["forget"].to(device)
 
-            # Some masked parameters are absent from the optimizer but still get gradients.
+            # Fisher 掩码可能排除整个张量，仍要清除它在上一批留下的梯度。
             model.zero_grad(set_to_none=True)
             terms = objective(images, labels, domains, forget)
             loss = terms["L_total"]
@@ -44,12 +57,16 @@ def train_epochs(model, loader, cfg, device, optimizer, objective, *, scheduler=
 
 
 @torch.no_grad()
-def predict(model, data, device, logits):
-    """Preserve the evaluation loader's domain and sample order."""
+def predict(model, data, device, logits, metrics):
+    """顺序遍历所有图片一次，按原域顺序拆回预测，再计算表格指标。"""
     model.eval()
     preds, labels = [], []
     for batch in data.test_loader:
         scores = logits(batch["img"].to(device))
         preds.extend(scores.argmax(dim=-1).cpu().tolist())
         labels.extend(batch["label"].tolist())
-    return data.predictions(preds, labels)
+    predictions = data.predictions(preds, labels)
+    evaluate(predictions, data.cfg.forget, metrics)
+    scores = metrics["pooled"]
+    print(" ".join(f"{key}={value:.2f}" for key, value in scores.items()), flush=True)
+    return predictions

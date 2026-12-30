@@ -1,16 +1,12 @@
 """CPU regression checks for the native training loop, with no CLIP weights."""
 
-import csv
 import math
 import unittest
 from collections import OrderedDict
 from copy import deepcopy
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from data.officehome import DOMAINS
 from main import parse, seed_everything
 
 
@@ -122,21 +118,6 @@ class ADUTests(unittest.TestCase):
         for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
             torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-8)
 
-    def test_sample_weighted_metrics_and_csv(self):
-        from method.adu.evaluation import evaluate
-
-        predictions = {
-            d: {"preds": np.array(pred), "labels": np.zeros(len(pred))}
-            for d, pred in zip(DOMAINS, ([0], [0, 0, 1], [1, 1, 1], [0]))
-        }
-        with TemporaryDirectory() as tmp:
-            scores = evaluate(predictions, ["art", "product"], Path(tmp))
-            self.assertEqual(scores, {"A": 75.0, "F": 75.0, "H": 75.0})
-            with (Path(tmp) / "adu.csv").open(newline="") as src:
-                rows = list(csv.reader(src))
-            self.assertEqual(rows[0], ["", "art product "])
-            self.assertEqual(rows[-1], ["Specific Acc.", "(100.000, 0.000)"])
-
 
 class OVDUTests(unittest.TestCase):
     def test_tms_class_edge_cases(self):
@@ -180,8 +161,8 @@ class OVDUTests(unittest.TestCase):
 
     def test_native_update_against_reference(self):
         import torch
-        from torch import nn
         import torch.nn.functional as F
+        from torch import nn
         from torch.utils.data import DataLoader
 
         from data.dataloader import PairedBatches

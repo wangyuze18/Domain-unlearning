@@ -1,7 +1,6 @@
 """Shared domain unlearning data, full or few-shot data and paired PyTorch loaders."""
 
 import random
-import warnings
 from collections import defaultdict
 from itertools import cycle
 
@@ -62,6 +61,7 @@ class PairedBatches:
 
     def __iter__(self):
         f, r = self.forget, self.retain
+        # 以较长侧定义每轮步数。短侧只循环已抽出的批次，不在轮内重新打乱。
         pairs = zip(cycle(f), r) if len(f) <= len(r) else zip(f, cycle(r))
         for forget, retain in pairs:
             yield forget + retain
@@ -85,19 +85,14 @@ class DomainUnlearningDataLoader:
         self.others = [d for d in self.domains if d not in forget]
         self.classnames = dataset.classnames
         self.cfg = cfg
-        self.split_seed = getattr(dataset, "split_seed", None)
-        if self.split_seed is not None and self.split_seed != cfg.seed:
-            warnings.warn(
-                f"Using existing data split (seed {self.split_seed}) with run seed {cfg.seed}. "
-                "This is the original split of a legacy checkpoint."
-            )
+        # 先在所有域固定支持集，再按 γ 截取同一类别排列的前缀。
+        # 这样改变遗忘域或类别比例时，同一域同一类中抽到的图片保持不变。
         train = {d: dataset.train[d] for d in self.domains}
         self.support = sample_support(train, cfg.shots, cfg.seed)
         self.class_order = list(range(len(self.classnames)))
-        # Only checkpoints from before the global seed setting have class_seed.
-        random.Random(getattr(cfg, "class_seed", cfg.seed)).shuffle(self.class_order)
+        random.Random(cfg.seed).shuffle(self.class_order)
         self.transform = image_transform(224, is_train=False)
-        # The adapters merge all source splits. Never filter this list by shots or gamma.
+        # 评测始终遍历全图，每张图一次。shots 和 γ 只改变训练清单。
         self.eval_counts = {d: len(samples) for d, samples in train.items()}
         evaluation = [
             (path, label, i) for i, d in enumerate(self.domains) for path, label in train[d]
@@ -129,7 +124,6 @@ class DomainUnlearningDataLoader:
             {
                 "seen": sorted(seen),
                 "heldout": sorted(self.class_order[n_seen:]),
-                "split_seed": self.split_seed,
                 "evaluation_set": "all",
                 "n_evaluation": len(self.test_loader.dataset),
                 "evaluation_counts": self.eval_counts,
@@ -141,6 +135,7 @@ class DomainUnlearningDataLoader:
     def training(self, gamma):
         cfg = self.cfg
         forget, retain, metadata = self.split(gamma)
+        # 训练与评测使用独立的随机数生成器，评测次数不会改变训练顺序。
         rng = torch.Generator().manual_seed(cfg.seed)
         loader = DataLoader(
             DomainImages(forget + retain, self.transform, self.forget_ids),

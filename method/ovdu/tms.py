@@ -8,14 +8,14 @@ from method.ovdu.fisher import fisher_mask, fisher_threshold, fisher_views
 
 
 def tms_loss(zr, positive_mean, zf, yr, yf, m_confuse):
-    """Rank retain positives above same-class forget examples, then mine other classes."""
+    """让保留样本更接近同类保留中心，同时引导遗忘样本靠近异类保留样本。"""
     matched = yr[:, None] == yf[None, :]
     positive = (zr * positive_mean).sum(dim=1, keepdim=True)
     pairs = zr @ zf.T
     preference = -F.logsigmoid(0.1 * (positive - pairs))
     retain = preference.masked_fill(~matched, 0).sum() / matched.sum().clamp_min(1)
 
-    # A forget example with no other-class anchor contributes to neither sum nor count.
+    # 每个遗忘样本只取最近的异类保留样本。没有可选异类时，分子分母都跳过。
     different = ~matched.T
     nearest = (zf @ zr.T).masked_fill(~different, -1e9).max(dim=1).values
     valid = different.any(dim=1)
@@ -39,8 +39,7 @@ def train_tms(model, loader, text, cfg, device, *, threshold=None):
     n_f = len(loader.batch_sampler.forget.sampler)
     alpha_r, alpha_f = n_r / (n_r + n_f), n_f / (n_r + n_f)
 
-    # Match the original 0.5 multiplier and unscale the logged epoch mean afterwards.
-    scale = cfg.lambda_pref / 0.5
+    # 同一次前向拿到两种表示。类别 CE 使用投影后特征，TMS 使用投影前的 CLS。
     backbone = None
 
     def capture(_module, _inputs, output):
@@ -62,21 +61,20 @@ def train_tms(model, loader, text, cfg, device, *, threshold=None):
         retain_ce = alpha_r * F.cross_entropy(projected_r @ text.T, yr)
         forget_ce = alpha_f * F.cross_entropy(projected_f @ text.T, yf)
 
+        # 排除锚点自身。批内缺少同类邻居时，中心向量保持为零。
         same = yr[:, None] == yr[None, :]
         same.fill_diagonal_(False)
         count = same.float().sum(dim=1, keepdim=True).clamp(min=1)
         positive_sum = (zr[None, :, :] * same.float()[:, :, None]).sum(dim=1)
         positive_mean = F.normalize(positive_sum / count, dim=-1)
-        preference = scale * tms_loss(zr, positive_mean, zf, yr, yf, m_confuse=cfg.m_confuse)
+        preference = tms_loss(zr, positive_mean, zf, yr, yf, m_confuse=cfg.m_confuse)
         return {
             "L_retain": retain_ce,
             "L_forget": forget_ce,
             "L_tms": preference,
-            "L_total": retain_ce - forget_ce + 0.5 * preference,
+            "L_total": retain_ce - forget_ce + cfg.lambda_pref * preference,
         }
 
     with model.visual.ln_post.register_forward_hook(capture):
         history = train_epochs(model, loader, cfg, device, optimizer, objective, masks=masks)
-    for epoch in history:
-        epoch["L_tms"] /= scale
     return history, alpha_r, alpha_f

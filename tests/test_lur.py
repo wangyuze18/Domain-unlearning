@@ -3,7 +3,6 @@
 import io
 import unittest
 from contextlib import redirect_stderr
-from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -12,14 +11,15 @@ import torch
 import torch.nn.functional as F
 
 from main import parse
+from method.lur.grad import full_gradient
 from method.lur.model import VisualLUR, load_clip
-from method.lur.training import lur_loss, train_lur
+from method.lur.training import train_lur
 
 
 class LURConfigTests(unittest.TestCase):
     def test_defaults_and_overrides(self):
         _, cfg, _ = parse(["--method", "lur"])
-        self.assertFalse(cfg.first_order)
+        self.assertFalse(hasattr(cfg, "first_order"))
         self.assertEqual((cfg.epochs, cfg.lr, cfg.alpha, cfg.lambda_f), (5, 1e-5, 1e-6, 1.0))
         self.assertEqual((cfg.optim, cfg.weight_decay, cfg.eps), ("adamw", 0.01, 1e-8))
         self.assertEqual(cfg.betas, [0.9, 0.999])
@@ -39,7 +39,6 @@ class LURConfigTests(unittest.TestCase):
                     "0",
                     "--lambda-f",
                     "0.4",
-                    "--first-order",
                     "--forget",
                     "product",
                     "art",
@@ -47,14 +46,13 @@ class LURConfigTests(unittest.TestCase):
             )
         self.assertEqual((cfg.alpha, cfg.lambda_f, cfg.lr, cfg.epochs), (0, 0.4, 0.02, 2))
         self.assertEqual(cfg.forget, ["art", "product"])
-        self.assertTrue(cfg.first_order)
 
     def test_invalid_options(self):
         for args in (
             ["lur", "--alpha", "-1"],
             ["lur", "--lambda-f", "nan"],
             ["lur", "--shots", "0"],
-            ["adu", "--first-order"],
+            ["lur", "--first-order"],
             ["ovdu", "--alpha", "0.1"],
         ):
             with (
@@ -109,17 +107,46 @@ class LURTests(unittest.TestCase):
         self.forget = (self.domains == 0) | (self.domains == 2)
         self.alpha, self.weight = 0.23, 0.7
 
-    def objective(self, first_order=False):
-        return lur_loss(
-            self.model,
-            self.x,
-            self.y,
-            self.domains,
-            self.forget,
-            alpha=self.alpha,
-            lambda_f=self.weight,
-            first_order=first_order,
-        )["L_total"]
+    def objective(self):
+        # 独立整批参考实现，只用于验证分块二阶梯度。
+        def domain_loss(logits, side):
+            domains, labels = self.domains[side], self.y[side]
+            return torch.stack(
+                [
+                    F.cross_entropy(logits[domains == d], labels[domains == d])
+                    for d in domains.unique()
+                ]
+            ).mean()
+
+        retain = domain_loss(self.model(self.x[~self.forget]), ~self.forget)
+        grads = torch.autograd.grad(retain, self.params, create_graph=True)
+        virtual = {
+            k: p - self.alpha * g
+            for (k, p), g in zip(self.model.named_parameters(), grads, strict=True)
+        }
+        logits = torch.func.functional_call(self.model, virtual, (self.x[self.forget],))
+        return retain - self.weight * domain_loss(logits, self.forget)
+
+    def test_chunked_gradient_matches_full_objective(self):
+        for alpha in (0.0, 1e-6, 0.23):
+            self.alpha = alpha
+            reference = self.objective()
+            expected = torch.autograd.grad(reference, self.params)
+            for chunk in (1, 3, 16):
+                with self.subTest(alpha=alpha, chunk=chunk):
+                    losses, grads = full_gradient(
+                        self.model,
+                        self.x,
+                        self.y,
+                        self.domains,
+                        self.forget,
+                        alpha,
+                        self.weight,
+                        chunk,
+                    )
+                    torch.testing.assert_close(losses[2], reference, atol=1e-12, rtol=1e-10)
+                    for actual, target in zip(grads, expected, strict=True):
+                        torch.testing.assert_close(actual, target, atol=1e-12, rtol=1e-10)
 
     def test_second_order_matches_finite_difference(self):
         start = [p.detach().clone() for p in self.params]
@@ -128,10 +155,6 @@ class LURTests(unittest.TestCase):
             self.assertIsNone(p.grad)
             torch.testing.assert_close(p, original, rtol=0, atol=0)
         full = torch.autograd.grad(loss, self.params)
-        approximate = self.objective(first_order=True)
-        torch.testing.assert_close(loss, approximate)
-        first = torch.autograd.grad(approximate, self.params)
-        self.assertGreater((full[0] - first[0]).norm().item(), 1e-5)
 
         # Perturb the entire visual tower, recomputing its virtual update each time.
         h = 1e-5
@@ -157,24 +180,6 @@ class LURTests(unittest.TestCase):
             torch.autograd.grad(actual, self.params),
             torch.autograd.grad(expected, self.params),
         )
-
-    def test_first_order_uses_the_virtual_visual_encoder(self):
-        def ce(model, domain):
-            side = self.domains == domain
-            return F.cross_entropy(model(self.x[side]), self.y[side])
-
-        retain = (ce(self.model, 1) + ce(self.model, 3)) / 2
-        g_r = torch.autograd.grad(retain, self.params)
-        virtual = deepcopy(self.model)
-        with torch.no_grad():
-            for p, grad in zip(virtual.visual.parameters(), g_r):
-                p.add_(grad, alpha=-self.alpha)
-        forget = (ce(virtual, 0) + ce(virtual, 2)) / 2
-        g_f = torch.autograd.grad(forget, tuple(virtual.visual.parameters()))
-        actual = self.objective(first_order=True)
-        torch.testing.assert_close(actual, retain - self.weight * forget)
-        for grad, r, f in zip(torch.autograd.grad(actual, self.params), g_r, g_f):
-            torch.testing.assert_close(grad, r - self.weight * f)
 
     def test_one_outer_update_on_original_visual_encoder(self):
         _, cfg, _ = parse(["--method", "lur", "--forget", "art", "product"])

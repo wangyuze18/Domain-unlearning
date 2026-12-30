@@ -1,7 +1,6 @@
 """Read all Office-Home images, including existing train/val directory layouts."""
 
 import argparse
-import json
 import zipfile
 from pathlib import Path
 
@@ -12,31 +11,25 @@ IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 class OfficeHome:
     domains = DOMAINS
 
-    def __init__(self, root, *, legacy_holdout=False):
+    def __init__(self, root):
         root = Path(root)
         self.root = (root / "office_home_dg").resolve()
         if not self.root.is_dir():
             raise FileNotFoundError(
                 f"Missing {self.root}. Run python -m data.officehome data/OfficeHome.zip --out {root}"
             )
-        self.split_seed = None
-        manifest = root / "manifest.json"
-        if legacy_holdout and manifest.is_file():
-            self.split_seed = json.loads(manifest.read_text(encoding="utf-8")).get("seed")
-        self.train, self.val, self.classnames = load_splits(self.root, legacy_holdout)
+        self.train, self.classnames = load_splits(self.root)
 
 
-def load_splits(root, legacy_holdout=False):
+def load_splits(root):
     """Merge legacy folders in class and filename order, with no holdout for new runs."""
     from torchvision.datasets import ImageFolder
 
-    train, val = {}, {}
+    train = {}
     classes = None
     for domain in DOMAINS:
         directory = root / domain
         folders = [directory / s for s in ("train", "val") if (directory / s).is_dir()]
-        if legacy_holdout and len(folders) != 2:
-            raise ValueError("Old checkpoints require the original train/val directories")
         if folders and any(p.is_dir() and p not in folders for p in directory.iterdir()):
             raise ValueError(f"Mixed Office-Home layouts under {directory}")
         train[domain] = []
@@ -46,13 +39,10 @@ def load_splits(root, legacy_holdout=False):
                 classes = folder.classes
             elif folder.classes != classes:
                 raise ValueError(f"Class folders in {path} differ from the other domains.")
-            if legacy_holdout and path.name == "val":
-                val[domain] = folder.samples
-            else:
-                train[domain].extend(folder.samples)
-        if not legacy_holdout:
-            train[domain].sort(key=lambda pair: (pair[1], Path(pair[0]).name))
-    return train, val, [name.replace("_", " ") for name in classes]
+            train[domain].extend(folder.samples)
+        # 同时支持 domain/class 和 domain/{train,val}/class，合并后固定顺序。
+        train[domain].sort(key=lambda pair: (pair[1], Path(pair[0]).name))
+    return train, [name.replace("_", " ") for name in classes]
 
 
 def parse_name(name):
@@ -69,7 +59,7 @@ def parse_name(name):
     return DOMAINS.index(domain), parts[-2]
 
 
-def prepare(archive, root, seed=None):
+def prepare(archive, root):
     """Extract every image into domain/class. Existing split folders remain readable."""
     if __package__:
         from .common import atomic_json
@@ -111,6 +101,5 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("archive", type=Path)
     p.add_argument("--out", type=Path, default=Path("data"))
-    p.add_argument("--seed", type=int, help=argparse.SUPPRESS)  # Legacy command, no sampling.
     args = p.parse_args()
-    prepare(args.archive, args.out, seed=args.seed)
+    prepare(args.archive, args.out)

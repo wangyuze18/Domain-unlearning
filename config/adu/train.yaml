@@ -1,11 +1,3 @@
-forget: [art]  # Jointly forget 1–3 domains, e.g. [art, clipart]
-# seed defaults to config/global.yaml
-gamma: [0.25, 0.5, 0.75, 1.0]
-shots: 8  # 1, 2, 4, 8, 16
-batch_size: 64  # per side, shared with OVDU
-num_workers: 4
-save_model: false
-
 # ADU §4.1, fixed
 epochs: 50
 lr: 0.0025

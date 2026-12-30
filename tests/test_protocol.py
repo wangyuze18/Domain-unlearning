@@ -15,7 +15,7 @@ import yaml
 from data.common import default_seed
 from data.officehome import DOMAINS, parse_name, prepare
 from main import checkpoint_path, output_folders, parse, save_run
-from summarize import rows, scores
+from summarize import dataset_rows
 
 
 class ProtocolTests(unittest.TestCase):
@@ -35,7 +35,7 @@ class ProtocolTests(unittest.TestCase):
                             # Equal sizes alone do not imply duplicate contents.
                             z.writestr(name, f"{DOMAINS.index(domain)}{label:02d}{i}".encode())
                 z.writestr("custom/clipart/class_01/copy.png", b"0000")
-            prepare(archive, root, seed=7)
+            prepare(archive, root)
             manifest = root / "manifest.json"
             saved = json.loads(manifest.read_text())
             self.assertEqual(set(saved), {"domains", "classes", "rows"})
@@ -46,7 +46,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue((images / "clipart" / "class_01" / "copy.png").is_file())
             self.assertFalse((images / "art" / "val").exists())
             self.assertFalse((images / "art" / "train").exists())
-            prepare(archive, root, seed=42)
+            prepare(archive, root)
             self.assertEqual(json.loads(manifest.read_text()), saved)
 
     def test_eight_shot_training_defaults(self):
@@ -110,6 +110,19 @@ class ProtocolTests(unittest.TestCase):
             )
             self.assertFalse(cfg.save_model or test.save_predictions)
             self.assertEqual((cfg.shots, cfg.gamma, test.batch_size), (4, [0.5], 32))
+
+    def test_shared_evaluation_overrides(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.yaml"
+            path.write_text("save_predictions: false\n")
+            for method in ("adu", "ovdu", "lur"):
+                _, _, test = parse(["--method", method, "--test-config", str(path)])
+                self.assertFalse(test.save_predictions)
+                self.assertEqual((test.batch_size, test.num_workers), (64, 4))
+            for text in ("num_workers: -1", "batch_size: true", "bad_key: true"):
+                path.write_text(text)
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    parse(["--method", "lur", "--test-config", str(path)])
 
     def test_paper_settings(self):
         with TemporaryDirectory() as tmp:
@@ -250,35 +263,28 @@ class ProtocolTests(unittest.TestCase):
             folder = output_folders(args, cfg)[1.0]
             folder.mkdir(parents=True)
             # A model without state_dict proves the no-save path never requests the weights.
-            save_run(folder, args, cfg, test, object(), preds, {"H": 50.0})
+            pooled = {"F": 50.0, "R": 50.0, "HM": 50.0}
+            save_run(folder, args, cfg, test, object(), preds, {"pooled": pooled})
             self.assertEqual(
                 {p.name for p in folder.iterdir()}, {"predictions.npz", "metrics.json"}
             )
             self.assertEqual(
-                json.loads((folder / "metrics.json").read_text())["metrics"]["H"], 50.0
+                json.loads((folder / "metrics.json").read_text())["metrics"]["pooled"], pooled
             )
-            self.assertEqual(next(rows(Path(tmp)))[-3:], [50, 50, 50])
-        self.assertEqual(scores(dict(zip(DOMAINS, [100, 0, 0, 0])), "art"), (100, 0, 0))
+            self.assertEqual(next(dataset_rows(Path(tmp)))[-3:], [50, 50, 50])
 
-    def test_joint_summary_and_legacy_report(self):
-        accuracy = dict(zip(DOMAINS, [0, 50, 50, 100]))
+    def test_pooled_metrics_do_not_need_prediction_archive(self):
         with TemporaryDirectory() as tmp:
-            args, cfg, _ = parse(
-                ["--method", "ovdu", "--output", tmp, "--forget", "clipart", "art", "--gamma", "1"]
-            )
+            args, cfg, test = parse(["--method", "lur", "--gamma", "1", "--output", tmp])
+            test.save_predictions = False
             folder = output_folders(args, cfg)[1]
             folder.mkdir(parents=True)
-            report = {"method": args.method, "train": vars(cfg), "accuracy": accuracy}
-            path = folder / "metrics.json"
-            path.write_text(json.dumps(report))
-            row = next(rows(Path(tmp)))
-            self.assertEqual(row[1], "art+clipart")
-            self.assertEqual(row[-3:], [25, 75, 75])
-            report["train"]["forget"] = "art"
-            path.write_text(json.dumps(report))
-            row = next(rows(Path(tmp)))
-            self.assertEqual(row[1], "art")
-            self.assertEqual(row[-3:], list(scores(accuracy, "art")))
+            preds = {d: {"preds": np.array([0]), "labels": np.array([0])} for d in DOMAINS}
+            save_run(
+                folder, args, cfg, test, object(), preds, {"pooled": {"F": 100, "R": 100, "HM": 0}}
+            )
+            self.assertFalse((folder / "predictions.npz").exists())
+            self.assertEqual(next(dataset_rows(Path(tmp)))[-3:], [100, 100, 0])
 
     def test_reject_invalid_runs(self):
         for extra in (

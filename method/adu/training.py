@@ -21,7 +21,7 @@ def pairwise_mmd(features, domains):
     total = features.new_zeros(())
     count = 0
     for a, b in combinations(domains.unique(), 2):
-        # Index each pair separately to preserve the accumulation order in backward.
+        # 每个域对独立取中位距离作核带宽，带宽本身不参与求导。
         x, y = features[domains == a], features[domains == b]
         if len(x) < 2 or len(y) < 2:
             continue
@@ -40,7 +40,7 @@ def optimizer_and_scheduler(model, cfg):
         model.parameters(), lr=cfg.lr, momentum=cfg.momentum, weight_decay=cfg.weight_decay
     )
     warmup = ConstantLR(optimizer, factor=cfg.warmup_lr / cfg.lr, total_iters=cfg.warmup_epochs)
-    # Restart the cosine clock after warmup, retaining the full 50-epoch period.
+    # 预热结束后从基础学习率开始余弦退火，周期仍为完整的 50 轮。
     cosine = CosineAnnealingLR(optimizer, T_max=cfg.epochs)
     scheduler = SequentialLR(optimizer, [warmup, cosine], milestones=[cfg.warmup_epochs])
     return optimizer, scheduler
@@ -52,14 +52,15 @@ def train_adu(model, loader, cfg, device):
     def objective(images, labels, domains, forget):
         logits, domain_logits = model(images)
         retain_ce = F.cross_entropy(logits[~forget], labels[~forget])
+        # 最小化保留 CE，同时最大化遗忘侧的预测熵，使分类分布趋于均匀。
         prob = logits[forget].softmax(dim=1)
         forget_entropy = -(prob * (prob + 1e-5).log()).sum(dim=1).mean()
-        # ADU uses the raw domain ID as target and computes MMD on FP32 domain logits.
+        # 域头最小化域分类误差，同时最大化域间差异。MMD 在 FP32 域 logits 上计算。
         mmd = pairwise_mmd(domain_logits.float(), domains) * cfg.mmd_weight
         ddl = F.cross_entropy(domain_logits, domains) * cfg.domainloss_weight
         domain_loss = ddl - mmd
         loss = retain_ce - forget_entropy
-        loss += domain_loss  # Preserve the original FP16 accumulation.
+        loss += domain_loss  # 保留 FP16 原地累加顺序，与已有训练结果一致。
         return {
             "L_retain": retain_ce,
             "L_forget": forget_entropy,

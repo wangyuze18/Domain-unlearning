@@ -1,2 +1,7 @@
-# Default for sampling, training and evaluation. Override with --seed.
+# 三种方法共用的采样设置。每个域的每个已见类抽取 shots 张图。
 seed: 42
+shots: 8
+gamma: [0.25, 0.5, 0.75, 1.0]
+batch_size: 64  # 遗忘侧、保留侧各自的上限
+num_workers: 4
+save_model: false

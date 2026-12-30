@@ -1,0 +1,4 @@
+# 训练后评测和检查点复测使用相同的完整图片清单。
+batch_size: 64
+num_workers: 4
+save_predictions: true

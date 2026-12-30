@@ -10,7 +10,7 @@ from method.ovdu import BASE_MODEL, LARGE_MODEL
 
 
 def compute_fisher(model, batches, text, device):
-    """Average squared CE gradients over up to ten batches, accumulating on CPU."""
+    """每侧最多取 10 个原始批次，逐参数累加 CE 梯度的平方，最后按批次数平均。"""
     model.eval()
     params = {name: p for name, p in model.named_parameters() if p.requires_grad}
     scores = {name: torch.zeros_like(p, device="cpu") for name, p in params.items()}
@@ -36,6 +36,7 @@ def fisher_mask(model, forget, retain, text, threshold, device):
     selected = total = 0
     for name, f in forgotten.items():
         r = retained[name]
+        # 只放行对遗忘侧相对更敏感的梯度。阈值比较的是相对差异，不是参数比例。
         mask = (f - r) / (f + r + 1e-8) > threshold
         selected += mask.sum().item()
         total += mask.numel()
@@ -48,7 +49,7 @@ def fisher_mask(model, forget, retain, text, threshold, device):
 
 @contextmanager
 def fisher_views(loader):
-    """Read the paired loader once without cycling either side for the Fisher pass."""
+    """Fisher 估计不计短侧循环的重复批次，退出时恢复训练首轮的打乱顺序。"""
     sampler = loader.batch_sampler
     state = loader.generator.get_state()
 
@@ -63,26 +64,17 @@ def fisher_views(loader):
                 pair[False] = images[~mask], labels[~mask]
             yield pair
 
-    class Side:
-        def __init__(self, stream, is_forget, size):
-            self.stream = stream
-            self.is_forget = is_forget
-            self.size = size
-
-        def __len__(self):
-            return self.size
-
-        def __iter__(self):
-            for pair in islice(self.stream, self.size):
-                yield pair.pop(self.is_forget)  # Release this side while tee buffers the other.
+    def side(stream, flag, size):
+        # 两侧轮流消费同一数据流。取出后即释放该侧图片，避免缓存整批图像。
+        for pair in islice(stream, size):
+            yield pair.pop(flag)
 
     batches = split_batches()
     first, second = tee(batches)
     try:
-        yield Side(first, True, len(sampler.forget)), Side(second, False, len(sampler.retain))
+        yield side(first, True, len(sampler.forget)), side(second, False, len(sampler.retain))
     finally:
-        batches.close()  # The Fisher estimate can stop after the first ten batches.
-        # Epoch one must use exactly the same shuffle as ADU.
+        batches.close()
         loader.generator.set_state(state)
 
 
@@ -99,7 +91,7 @@ def fisher_threshold(train, gamma=None):
     if dataset == "officehome":
         return 0.15 if domain == "real_world" else 0.3
 
-    # Mini-DomainNet. A sweep must pass its current fraction, never the first one.
+    # Mini-DomainNet 各档的阈值可能不同。多档运行必须传入当前档的 γ。
     if gamma is None:
         if len(train.gamma) != 1:
             raise ValueError("Pass the current gamma when sweeping class fractions")

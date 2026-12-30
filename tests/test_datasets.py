@@ -15,14 +15,14 @@ from data.mini_domainnet import MiniDomainNet
 from data.pacs import PACS
 from main import DATASETS, FRACTIONS, load_checkpoint, output_folders, parse
 from method.ovdu.fisher import fisher_threshold
-from summarize import grouped_rows, scores
+from summarize import grouped_rows
 
 
 class DatasetTests(unittest.TestCase):
     def test_full_protocol_and_all_combinations(self):
         paths = set()
         for ds, adapter in DATASETS.items():
-            for method in ("adu", "ovdu"):
+            for method in ("adu", "ovdu", "lur"):
                 base = ["--method", method, "--dataset", ds]
                 self.assertEqual(parse(base)[1].forget, [adapter.domains[0]])
                 for size in (1, 2, 3):
@@ -35,7 +35,7 @@ class DatasetTests(unittest.TestCase):
                 for invalid in (list(adapter.domains), ["invalid"], [adapter.domains[0]] * 2):
                     with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                         parse(base + ["--forget", *invalid])
-        self.assertEqual(len(paths), 336)
+        self.assertEqual(len(paths), 504)
 
     def test_dataset_aware_fisher_threshold(self):
         for model in ("ViT-B-16-quickgelu", "ViT-L-14-quickgelu"):
@@ -81,18 +81,15 @@ class DatasetTests(unittest.TestCase):
         rows = [(d, y) for d in PACS.domains for y in range(7) for _ in range(10)]
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "manifest.json"
-            path.write_text(json.dumps(dict(seed=42, rows=rows, test=list(range(0, 280, 5)))))
+            path.write_text(json.dumps({"seed": 42, "rows": rows, "test": list(range(0, 280, 5))}))
             data = PACS(tmp)
-            self.assertIsNone(data.split_seed)
-            self.assertFalse(data.val)
-            legacy = PACS(tmp, legacy_holdout=True)
             for d in data.domains:
                 self.assertEqual(len(data.train[d]), 70)
-                self.assertCountEqual(data.train[d], legacy.train[d] + legacy.val[d])
+                self.assertEqual(
+                    [label for _, label in data.train[d]], [i // 10 for i in range(70)]
+                )
             path.write_text(json.dumps({"rows": rows}))
             self.assertEqual(PACS(tmp).train, data.train)
-            with self.assertRaisesRegex(ValueError, "original split"):
-                PACS(tmp, legacy_holdout=True)
             path.write_text(json.dumps({"rows": [["invalid", 0]]}))
             with self.assertRaises(ValueError):
                 PACS(tmp)
@@ -107,13 +104,11 @@ class DatasetTests(unittest.TestCase):
                         "".join(f"{d}/class_{i}/{split}.jpg {i}\n" for i in reversed(range(126)))
                     )
             data = MiniDomainNet(tmp)
-            self.assertIsNone(data.split_seed)
             self.assertEqual(data.classnames[90], "class 90")
             self.assertEqual(data.train["real"][0][1], 125)
             self.assertEqual(len(data.train["real"]), 252)
-            self.assertFalse(data.val)
-            legacy = MiniDomainNet(tmp, legacy_holdout=True)
-            self.assertEqual(data.train["real"], legacy.train["real"] + legacy.val["real"])
+            self.assertTrue(data.train["real"][0][0].endswith("train.jpg"))
+            self.assertTrue(data.train["real"][126][0].endswith("test.jpg"))
             (folder / "real_test.txt").write_text("real/class_0/train.jpg 0\n")
             with self.assertRaisesRegex(ValueError, "Duplicate"):
                 MiniDomainNet(tmp)
@@ -124,79 +119,60 @@ class DatasetTests(unittest.TestCase):
             path.write_text("dataset: pacs\nforget: [sketch, photo]\n")
             _, cfg, _ = parse(["--method", "ovdu", "--config", str(path)])
             args, _, _ = parse(["--model", str(path), "--evaluation"])
-            saved = dict(method="ovdu", train=vars(cfg), state_dict={})
+            saved = {"method": "ovdu", "train": vars(cfg), "state_dict": {}}
             with patch("torch.load", return_value=saved):
                 restored, _, _ = load_checkpoint(args)
             self.assertEqual(restored.dataset, "pacs")
             self.assertEqual(restored.forget, ["photo", "sketch"])
 
-    def test_grouping_does_not_mix_datasets_or_seeds(self):
+    def test_groups_average_task_hm_without_mixing_datasets_and_seeds(self):
         with TemporaryDirectory() as tmp:
-            expected = []
             for ds, seed in (("pacs", 42), ("pacs", 7), ("officehome", 42)):
                 domains = DATASETS[ds].domains
-                acc = dict(zip(domains, [50, 40, 95, 10]))
-                for domain in domains[:2]:
-                    cfg = dict(dataset=ds, shots="all", seed=seed, epochs=10, forget=[domain])
-                    folder = Path(tmp) / ds / "ovdu" / domain / f"nall_seed{seed}" / "cf1"
+                # 两个组合的 HM 均为 0。先平均 F、R 再计算 HM 会错误地得到 50。
+                for domain, value in zip(domains, [0, 100]):
+                    folder = Path(tmp) / ds / "ovdu" / domain / f"n8_seed{seed}" / "cf1"
                     folder.mkdir(parents=True)
-                    (folder / "metrics.json").write_text(
-                        json.dumps(dict(method="ovdu", train=cfg, accuracy=acc))
-                    )
-                    if ds == "pacs" and seed == 42:
-                        expected.append(scores(acc, [domain]))
+                    cfg = {
+                        "dataset": ds,
+                        "shots": 8,
+                        "seed": seed,
+                        "epochs": 10,
+                        "forget": [domain],
+                        "gamma": [1],
+                    }
+                    pooled = {"F": value, "R": value, "HM": 0}
+                    report = {
+                        "method": "ovdu",
+                        "train": cfg,
+                        "accuracy": dict.fromkeys(domains, value),
+                        "metrics": {"pooled": pooled},
+                    }
+                    (folder / "metrics.json").write_text(json.dumps(report))
             grouped = list(grouped_rows(Path(tmp)))
             self.assertEqual(len(grouped), 3)
-            self.assertTrue(all(row[2] == 1 and row[7] == 2 for row in grouped))
-            f, r, old_h = (sum(values) / 2 for values in zip(*expected))
-            self.assertAlmostEqual(grouped[0][-1], 2 * (100 - f) * r / (100 - f + r))
-            self.assertNotAlmostEqual(grouped[0][-1], old_h)
-            legacy = list(grouped_rows(Path(tmp), "mean-task"))
-            self.assertAlmostEqual(legacy[0][-1], old_h)
+            self.assertTrue(all(row[2] == 1 and row[7:] == [2, 50, 50, 0] for row in grouped))
 
-    def test_summary_rejects_mixed_training_and_held_out_results(self):
+    def test_archive_without_pooled_metrics_uses_predictions(self):
         with TemporaryDirectory() as tmp:
-            for d in ("art", "clipart"):
-                folder = Path(tmp) / "ovdu" / d / "nall_seed42" / "cf1"
-                folder.mkdir(parents=True)
-                cfg = dict(shots="all", seed=42, epochs=10, forget=[d])
-                if d == "art":
-                    cfg["evaluation_set"] = "train"
-                acc = dict.fromkeys(DATASETS["officehome"].domains, 50)
-                (folder / "metrics.json").write_text(
-                    json.dumps(dict(method="ovdu", train=cfg, accuracy=acc))
-                )
-            with self.assertRaisesRegex(ValueError, "separate roots"):
-                list(grouped_rows(Path(tmp)))
-
-    def test_ovdu_table_one_aggregation_and_zero_case(self):
-        with TemporaryDirectory() as tmp:
-            # A split where averaging the two HMs gives 0 but HM of the means gives 50.
-            for d, value in (("art", 0), ("clipart", 100)):
-                folder = Path(tmp) / "ovdu" / d / "nall_seed42" / "cf1"
-                folder.mkdir(parents=True)
-                cfg = dict(shots="all", seed=42, epochs=10, forget=[d])
-                acc = dict.fromkeys(DATASETS["officehome"].domains, value)
-                (folder / "metrics.json").write_text(
-                    json.dumps(dict(method="ovdu", train=cfg, accuracy=acc))
-                )
-            self.assertEqual(next(grouped_rows(Path(tmp)))[-3:], [50, 50, 50])
-            self.assertEqual(next(grouped_rows(Path(tmp), "mean-task"))[-1], 0)
-            self.assertEqual(scores(dict(art=100, product=0), ["art"]), (100, 0, 0))
-
-    def test_adu_protocol_pools_samples_and_uses_forget_error(self):
-        with TemporaryDirectory() as tmp:
-            p = Path(tmp) / "adu" / "art+clipart" / "nall_seed42" / "cf1"
+            p = Path(tmp) / "adu" / "art+clipart" / "n8_seed42" / "cf1"
             p.mkdir(parents=True)
-            cfg = dict(shots="all", seed=42, epochs=50, forget=["art", "clipart"])
-            acc = dict(art=100, clipart=0, product=100, real_world=0)
-            (p / "metrics.json").write_text(json.dumps(dict(method="adu", train=cfg, accuracy=acc)))
+            cfg = {"shots": 8, "seed": 42, "epochs": 50, "forget": ["art", "clipart"], "gamma": [1]}
+            acc = {"art": 100, "clipart": 0, "product": 100, "real_world": 0}
+            report = {"method": "adu", "train": cfg, "accuracy": acc, "metrics": {"F": 75, "A": 40}}
+            path = p / "metrics.json"
+            path.write_text(json.dumps(report))
+            with self.assertRaises(FileNotFoundError):
+                list(grouped_rows(Path(tmp)))
             arrays = {}
             for d, n in zip(acc, [1, 3, 2, 3]):
                 arrays[d + "_labels"] = np.zeros(n, dtype=int)
                 arrays[d + "_preds"] = np.full(n, int(acc[d] == 0))
             np.savez(p / "predictions.npz", **arrays)
-            self.assertEqual(next(grouped_rows(Path(tmp)))[-3:], [50, 50, 50])
-            err, mem, h = next(grouped_rows(Path(tmp), "adu"))[-3:]
-            self.assertEqual((err, mem), (75, 40))
+            f, r, h = next(grouped_rows(Path(tmp)))[-3:]
+            self.assertEqual((f, r), (25, 40))
             self.assertAlmostEqual(h, 2 * 75 * 40 / 115)
+            cfg["evaluation_set"] = "holdout"
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "full-image"):
+                list(grouped_rows(Path(tmp)))

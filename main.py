@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from data.common import CONFIG, atomic_json, default_seed, forget_domains, validate_seed
+from data.common import CONFIG, atomic_json, forget_domains, validate_seed
 from data.mini_domainnet import MiniDomainNet
 from data.officehome import OfficeHome
 from data.pacs import PACS
@@ -68,24 +68,33 @@ def seed_everything(seed):
 
 
 def test_settings(args):
-    test = argparse.Namespace(**read_config(args.test_config or CONFIG / args.method / "test.yaml"))
-    if not hasattr(test, "num_workers"):
-        test.num_workers = 4
-    if test.batch_size < 1 or not isinstance(test.save_predictions, bool):
-        raise ValueError("invalid batch_size or save_predictions in test configuration")
+    settings = read_config(CONFIG / "test.yaml")
+    if args.test_config:
+        overrides = read_config(args.test_config)
+        if not isinstance(overrides, dict) or overrides.keys() - settings.keys():
+            raise ValueError("Unknown or invalid test configuration")
+        settings.update(overrides)
+    test = argparse.Namespace(**settings)
+    if (
+        type(test.batch_size) is not int
+        or test.batch_size < 1
+        or type(test.num_workers) is not int
+        or test.num_workers < 0
+        or type(test.save_predictions) is not bool
+    ):
+        raise ValueError("Invalid test batch size, worker count or save_predictions")
     return test
 
 
 def parse(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument(
         "--method", choices=tuple(METHODS), help="training method (inferred for evaluation)"
     )
-    p.add_argument("--config", type=Path, help="override values in the method's train.yaml")
-    p.add_argument("--test-config", type=Path, help="replace the method's test.yaml")
+    p.add_argument("--config", type=Path, help="override training defaults with a YAML file")
+    p.add_argument("--test-config", type=Path, help="override shared evaluation defaults")
     p.add_argument("--model", type=Path, metavar="PATH", help="trained checkpoint for evaluation")
     p.add_argument("--evaluation", action="store_true", help="evaluate --model without training")
-    p.add_argument("--test", type=Path, help=argparse.SUPPRESS)  # Older evaluation commands.
     p.add_argument("--data", type=Path, default=Path("data"))
     p.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS, help="pretrained CLIP file")
     p.add_argument("--model-root", type=Path, default=Path("models"), help="saved model root")
@@ -95,7 +104,9 @@ def parse(argv=None):
     group.add_argument("--dataset", choices=tuple(DATASETS), help="default: officehome")
     group.add_argument("--forget", nargs="+", help="domains to forget jointly")
     group.add_argument(
-        "--shots", type=parse_shots, metavar="N|all",
+        "--shots",
+        type=parse_shots,
+        metavar="N|all",
         help="use all training images or N images per domain and seen class",
     )
     group.add_argument("--seed", type=int, help="global seed (default from config/global.yaml)")
@@ -104,19 +115,10 @@ def parse(argv=None):
     lur = p.add_argument_group("LUR overrides", argument_default=argparse.SUPPRESS)
     lur.add_argument("--alpha", type=float, help="virtual retain step size (0 for NegGrad+)")
     lur.add_argument("--lambda-f", type=float, help="weight of the forget cross-entropy")
-    lur.add_argument(
-        "--first-order",
-        action=argparse.BooleanOptionalAction,
-        help="stop gradients through the inner gradient (default: full LUR)",
-    )
     args = p.parse_args(argv)
-    if args.test is not None:
-        if args.model is not None:
-            p.error("specify only one checkpoint path")
-        args.model, args.evaluation = args.test, True
     if args.evaluation != (args.model is not None):
         p.error("use --model PATH and --evaluation together")
-    lur_keys = ("alpha", "lambda_f", "first_order")
+    lur_keys = ("alpha", "lambda_f")
     keys = ("dataset", "forget", "shots", "seed", "gamma", "save_model", *lur_keys)
     overrides = {k: vars(args)[k] for k in keys if k in vars(args)}
     if args.evaluation:
@@ -129,75 +131,74 @@ def parse(argv=None):
     if not args.method:
         p.error("training requires --method")
     if args.method != "lur" and any(k in vars(args) for k in lur_keys):
-        p.error("--alpha, --lambda-f and --first-order require --method lur")
-    root = CONFIG / args.method
-    try:
-        test = test_settings(args)
-    except ValueError as exc:
-        p.error(str(exc))
+        p.error("--alpha and --lambda-f require --method lur")
+    # 覆盖顺序为全局默认值、方法配置、自定义 YAML、命令行。
     settings = {
-        "dataset": "officehome", "seed": default_seed(), "evaluation_set": "all",
-        **read_config(root / "train.yaml"),
+        "dataset": "officehome",
+        "evaluation_set": "all",
+        **read_config(CONFIG / "global.yaml"),
+        **read_config(CONFIG / args.method / "train.yaml"),
     }
     custom = read_config(args.config) if args.config else {}
     if not isinstance(custom, dict):
         p.error("expected a mapping of training settings")
-    if "class_seed" in settings or "class_seed" in custom:
-        p.error("replace class_seed with seed, which now controls all sampling and training")
-    if unknown := custom.keys() - settings.keys():
+    if unknown := custom.keys() - settings.keys() - {"forget"}:
         p.error(f"unknown training settings: {', '.join(map(str, unknown))}")
-    settings.update(custom)
-    settings.update(overrides)
+    settings.update(custom | overrides)
     if settings["evaluation_set"] != "all":
         p.error("evaluation always covers every image; remove the old evaluation_set setting")
     if not isinstance(settings["dataset"], str) or settings["dataset"] not in DATASETS:
         p.error(f"dataset must be one of {tuple(DATASETS)}")
     domains = DATASETS[settings["dataset"]].domains
-    if "forget" not in overrides and "forget" not in custom and settings["forget"] == ["art"]:
-        settings["forget"] = [domains[0]]
-    for key, choices in PAPER_SETTINGS.get(args.method, {}).items():
-        if isinstance(settings[key], bool) or settings[key] not in choices:
-            p.error(f"{args.method} {key} must be one of {choices}")
+    settings.setdefault("forget", [domains[0]])
     cfg = argparse.Namespace(**settings)
     try:
         validate_seed(cfg.seed)
         cfg.forget = forget_domains(cfg.forget, domains)
+        validate_training(args.method, cfg)
+        test = test_settings(args)
     except ValueError as exc:
         p.error(str(exc))
+    return args, cfg, test
+
+
+def validate_training(method, cfg):
+    """校验论文固定参数和允许的搜索范围，避免错误配置悄悄改变实验。"""
+    settings = vars(cfg)
+    for key, choices in PAPER_SETTINGS[method].items():
+        if isinstance(settings[key], bool) or settings[key] not in choices:
+            raise ValueError(f"{method} {key} must be one of {choices}")
     if cfg.shots != "all" and (type(cfg.shots) is not int or cfg.shots < 1):
-        p.error("shots must be 'all' or a positive integer")
+        raise ValueError("shots must be 'all' or a positive integer")
     if any(type(settings[k]) is not int for k in ("epochs", "batch_size", "num_workers")):
-        p.error("epochs, batch size and number of workers must be integers")
+        raise ValueError("epochs, batch size and number of workers must be integers")
     if min(cfg.epochs, cfg.batch_size) < 1 or cfg.num_workers < 0:
-        p.error("epochs and batch size must be positive, workers nonnegative")
-    if args.method == "lur":
+        raise ValueError("epochs and batch size must be positive, workers nonnegative")
+    if method == "lur":
         for key in ("lr", "alpha", "lambda_f", "weight_decay", "eps"):
             value = settings[key]
             if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-                p.error(f"lur {key} must be a finite nonnegative number")
+                raise ValueError(f"lur {key} must be a finite nonnegative number")
         if cfg.lr == 0 or cfg.eps == 0:
-            p.error("lur requires positive lr and eps")
+            raise ValueError("lur requires positive lr and eps")
         if (
             not isinstance(cfg.betas, list)
             or len(cfg.betas) != 2
             or any(type(b) not in (int, float) or not 0 <= b < 1 for b in cfg.betas)
         ):
-            p.error("lur betas must be two numbers in [0, 1)")
+            raise ValueError("lur betas must be two numbers in [0, 1)")
         if type(cfg.chunk) is not int or cfg.chunk < 1:
-            p.error("lur chunk must be a positive integer")
-        if not isinstance(cfg.first_order, bool):
-            p.error("lur first_order must be a boolean")
-    if not isinstance(cfg.save_model, bool):
-        p.error("save_model must be a boolean")
+            raise ValueError("lur chunk must be a positive integer")
+    if type(cfg.save_model) is not bool:
+        raise ValueError("save_model must be a boolean")
     if (
         not isinstance(cfg.gamma, list)
         or not cfg.gamma
         or any(isinstance(g, bool) or g not in FRACTIONS for g in cfg.gamma)
     ):
-        p.error(f"gamma must be a list of class fractions from {FRACTIONS}")
+        raise ValueError(f"gamma must be a list of class fractions from {FRACTIONS}")
     if len(set(cfg.gamma)) != len(cfg.gamma):
-        p.error("duplicate class fractions")
-    return args, cfg, test
+        raise ValueError("duplicate class fractions")
 
 
 def load_checkpoint(args):
@@ -210,7 +211,7 @@ def load_checkpoint(args):
     if args.method and args.method != saved["method"]:
         raise ValueError("Checkpoint and --method disagree")
     args.method = saved["method"]
-    if not isinstance(saved.get("train"), dict) or not isinstance(saved.get("state_dict"), dict):
+    if not all(isinstance(saved.get(k), dict) for k in ("train", "state_dict")):
         raise ValueError("Checkpoint must contain train and state_dict")
     cfg = argparse.Namespace(**saved["train"])
     cfg.dataset = getattr(cfg, "dataset", "officehome")
@@ -326,7 +327,7 @@ def main(argv=None):
         folder.mkdir(parents=True, exist_ok=True)
 
     def runs():
-        # A fraction run alone must start with the same RNG state as in a sweep.
+        # 单独跑某个 γ 和连续跑四档时，模型初始化与采样顺序都要相同。
         for gamma, folder in folders.items():
             seed_everything(cfg.seed)
             if args.evaluation:

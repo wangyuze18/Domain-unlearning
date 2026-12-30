@@ -14,6 +14,7 @@ class VisualLUR(nn.Module):
         self.register_buffer("text", text.detach())
 
     def forward(self, images):
+        # 文本向量已归一化并冻结，两侧交叉熵都直接使用余弦相似度。
         image = F.normalize(self.visual(images), dim=-1)
         return image @ self.text.T
 

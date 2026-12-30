@@ -1,8 +1,8 @@
-"""Office-Home data, training and domain unlearning methods."""
+"""ADU、OVDU 和 LUR 的统一调用入口。"""
 
 from . import adu, lur, ovdu
 
-# Entry modules defer PyTorch imports until the caller has selected the CUDA device.
+# 入口延迟导入 PyTorch，保证在初始化 CUDA 之前完成设备选择。
 METHODS = {"adu": adu.run, "ovdu": ovdu.run, "lur": lur.run}
 
 
@@ -14,4 +14,4 @@ def get_method(name):
         raise ValueError(f"Unknown method {name!r}. Choose from {', '.join(METHODS)}.") from None
 
 
-__all__ = ["METHODS", "get_method", "adu", "ovdu", "lur"]
+__all__ = ["METHODS", "adu", "get_method", "lur", "ovdu"]

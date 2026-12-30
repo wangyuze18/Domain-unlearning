@@ -6,7 +6,12 @@ import torch
 import torch.nn.functional as F
 from open_clip import tokenize
 from open_clip.model import convert_weights_to_lp
-from open_clip.transformer import LayerNormFp32, QuickGELU, ResidualAttentionBlock, TextTransformer
+from open_clip.transformer import (
+    LayerNormFp32,
+    QuickGELU,
+    ResidualAttentionBlock,
+    TextTransformer,
+)
 from torch import nn
 
 PROMPT_LENGTH = 8
@@ -18,7 +23,7 @@ def _prompt(width):
 
 
 class InstaPG(nn.Module):
-    """Generate the ninth layer's prompts by attending to the image's patch tokens."""
+    """第 9 层用提示作查询、图像块作键和值，为每张图生成专属提示。"""
 
     def __init__(self, width, heads):
         super().__init__()
@@ -48,7 +53,7 @@ class PromptBlock(ResidualAttentionBlock):
         super().__init__(
             width, heads, act_layer=QuickGELU, norm_layer=LayerNormFp32, batch_first=False
         )
-        # Layer one receives the prompts from the image embedding, before ln_pre.
+        # 第 1 层的提示在图像嵌入后添加。第 2 至 9 层替换序列末尾的提示。
         if 0 < index < PROMPT_DEPTH:
             self.VPT_shallow = _prompt(width)
         if index == PROMPT_DEPTH - 1:
@@ -56,6 +61,7 @@ class PromptBlock(ResidualAttentionBlock):
 
     def forward(self, x):
         if hasattr(self, "VPT_shallow"):
+            # 保留 CLS 和图像块，替换旧提示后序列长度保持不变。
             tokens = x[:-PROMPT_LENGTH]
             prompt = self.VPT_shallow.expand(x.size(1), -1, -1).transpose(0, 1).to(x.dtype)
             if hasattr(self, "cross_attn"):
@@ -127,9 +133,10 @@ class VisualADU(nn.Module):
         self.register_buffer("text", F.normalize(text, dim=-1))
         self.register_buffer("scale", backbone.logit_scale.exp())
         self.image_encoder = backbone.visual
+        # 原始 CLIP 两塔冻结，只训练视觉提示、InstaPG 和下面的域分类头。
         for name, param in self.image_encoder.named_parameters():
             param.requires_grad_("VPT" in name or "cross_attn" in name)
-        # Preserve the original OfficeHomeDF head and checkpoint keys.
+        # 保留 ADU 原始域头的输出维度，训练时直接用域编号分类。
         self.domain_classifier = nn.Linear(text.size(1), num_domains * len(classnames)).to(text)
 
     def forward(self, images):

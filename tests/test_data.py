@@ -71,9 +71,7 @@ class DataTests(unittest.TestCase):
                 path = self.root / f"{domain}_{label}.png"
                 Image.new("RGB", (4, 4)).save(path)
                 rows[domain].append((path, label))
-        dataset = SimpleNamespace(
-            domains=domains, train=rows, val=rows, classnames=["a", "b", "c", "d"]
-        )
+        dataset = SimpleNamespace(domains=domains, train=rows, classnames=["a", "b", "c", "d"])
         cfg = SimpleNamespace(
             forget=["north", "west"], shots=1, seed=0, num_workers=0, batch_size=4
         )
@@ -156,16 +154,29 @@ class DataTests(unittest.TestCase):
         # Vary group sizes, keeping at least 8 distinct paths in each domain and class.
         for d, domain in enumerate(DOMAINS):
             dataset.train[domain] = [
-                (f"{domain}/{label}/{i}", label)
-                for label in range(8) for i in range(9 + d)
+                (f"{domain}/{label}/{i}", label) for label in range(8) for i in range(9 + d)
             ]
         full = [(p, y, i) for i, d in enumerate(DOMAINS) for p, y in dataset.train[d]]
         previous = {}
         for method in ("adu", "ovdu"):
-            _, cfg, test = parse([
-                "--method", method, "--shots", "8", "--seed", "42",
-                "--class-fraction", "0.25", "0.5", "0.75", "1", "--forget", "art", "product",
-            ])
+            _, cfg, test = parse(
+                [
+                    "--method",
+                    method,
+                    "--shots",
+                    "8",
+                    "--seed",
+                    "42",
+                    "--class-fraction",
+                    "0.25",
+                    "0.5",
+                    "0.75",
+                    "1",
+                    "--forget",
+                    "art",
+                    "product",
+                ]
+            )
             data = DomainUnlearningDataLoader(dataset, cfg, test)
             for gamma in cfg.gamma:
                 loader, meta = data.training(gamma)
@@ -174,8 +185,10 @@ class DataTests(unittest.TestCase):
                 self.assertEqual(meta["n_evaluation"], len(full))
                 self.assertEqual(data.test_loader.dataset.samples, full)
                 self.assertEqual(len(meta["seen"]), round(8 * gamma))
-                self.assertEqual(Counter((d, y) for _, y, d in train),
-                                 {(d, y): 8 for d in range(4) for y in meta["seen"]})
+                self.assertEqual(
+                    Counter((d, y) for _, y, d in train),
+                    {(d, y): 8 for d in range(4) for y in meta["seen"]},
+                )
                 self.assertEqual(len(set(train)), len(train))
                 self.assertTrue(set(train) < set(full))
                 self.assertEqual(previous.setdefault(gamma, train), train)
@@ -184,30 +197,48 @@ class DataTests(unittest.TestCase):
                 for domain in DOMAINS:
                     self.assertEqual(set(outputs[domain]["labels"]), set(range(8)))
 
-    def test_ovdu_full_dataset_baseline_shared_but_post_training_predictions_are_fresh(self):
+    def test_ovdu_resets_and_evaluates_once_per_fraction(self):
         import torch
 
         from data.mini_domainnet import MiniDomainNet
         from method.ovdu import run
 
-        args, cfg, test = parse([
-            "--method", "ovdu", "--dataset", "mini_domainnet", "--forget", "clipart",
-            "--device", "cpu", "--shots", "1", "--gamma", "0.25", "0.5", "0.75", "1",
-        ])
+        args, cfg, test = parse(
+            [
+                "--method",
+                "ovdu",
+                "--dataset",
+                "mini_domainnet",
+                "--forget",
+                "clipart",
+                "--device",
+                "cpu",
+                "--shots",
+                "1",
+                "--gamma",
+                "0.25",
+                "0.5",
+                "0.75",
+                "1",
+            ]
+        )
+        test.batch_size, test.num_workers = 128, 0
         dataset = OfficeHome(self.root)
         dataset.domains = MiniDomainNet.domains
         dataset.train = dict(zip(dataset.domains, dataset.train.values(), strict=True))
         data = DomainUnlearningDataLoader(dataset, cfg, test)
-        model = SimpleNamespace(visual=torch.nn.Linear(1, 1, bias=False))
+        model = torch.nn.Module()
+        model.visual = torch.nn.Linear(1, 1, bias=False)
         torch.nn.init.zeros_(model.visual.weight)
         passes = []
         thresholds = []
 
-        def predict(model, data, device, logits):
+        def logits(images):
             value = int(model.visual.weight.item())
             passes.append(value)
-            labels = [y for _, y, _ in data.test_loader.dataset.samples]
-            return data.predictions([value] * len(labels), labels)
+            scores = torch.zeros(len(images), len(data.classnames))
+            scores[:, value] = 1
+            return scores
 
         def train(model, loader, text, cfg, device, *, threshold):
             self.assertEqual(model.visual.weight.item(), 0)
@@ -217,18 +248,19 @@ class DataTests(unittest.TestCase):
 
         runs = ((g, None, *data.training(g)) for g in data.cfg.gamma)
         with (
-            patch("method.ovdu.model.load_clip", return_value=(model, None, None)) as load,
+            patch("method.ovdu.model.load_clip", return_value=(model, None, logits)) as load,
             patch("method.ovdu.tms.train_tms", side_effect=train),
-            patch("method.engine.predict", side_effect=predict),
         ):
             results = list(run(args, data, None, runs))
         load.assert_called_once_with(args.weights, data.classnames, "cpu", "ViT-B-16-quickgelu")
         self.assertEqual(thresholds, [0.3, 0.5, 0.5, 0.5])
         self.assertEqual([meta["threshold"] for _, _, _, meta in results], thresholds)
-        self.assertEqual(passes, [0, 1, 2, 3, 4])
+        self.assertEqual(passes, [1, 2, 3, 4])
         for gamma, _, preds, meta in results:
             self.assertEqual(sum(len(p["labels"]) for p in preds.values()), 96)
-            self.assertEqual(meta["primary_quantities"]["A_f_unseen"] is None, gamma == 1)
+            self.assertEqual(meta["partitions"]["unseen"] is None, gamma == 1)
+            self.assertEqual(meta["pooled"]["F"], 12.5)
+            self.assertEqual(meta["pooled"]["R"], 12.5)
 
     def test_new_officehome_layout_without_partitions(self):
         from PIL import Image
@@ -259,7 +291,7 @@ class DataTests(unittest.TestCase):
                 train.pop("evaluation_set")
             else:
                 train["evaluation_set"] = old
-            saved = dict(method="ovdu", train=train, state_dict={})
+            saved = {"method": "ovdu", "train": train, "state_dict": {}}
             with patch("torch.load", return_value=saved):
                 restored, ev, _ = load_checkpoint(args)
             self.assertEqual(restored.evaluation_set, "all")
@@ -347,7 +379,8 @@ class DataTests(unittest.TestCase):
             self.assertEqual(metrics["editable"], "visual")
             self.assertFalse(torch.equal(model.visual.stem.weight, initial.visual.stem.weight))
             self.assertFalse(torch.equal(model.visual.proj, initial.visual.proj))
-            self.assertIsNone(metrics["primary_quantities"]["A_f_unseen"])
+            self.assertIsNone(metrics["partitions"]["unseen"])
+            self.assertEqual(metrics["pooled"], metrics["partitions"]["seen"])
             _, alone, _, _ = next(run(args, data, None, runs([1.0])))
             torch.testing.assert_close(alone.state_dict(), model.state_dict(), rtol=0, atol=0)
             _, loaded, restored, info = next(run(args, data, model.state_dict(), runs([1.0])))

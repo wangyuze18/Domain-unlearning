@@ -8,10 +8,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from method import METHODS, adu, get_method, lur, ovdu
-from method.evaluation import config_metrics
 from data.officehome import DOMAINS
 from main import load_checkpoint, main, parse
+from method import METHODS, adu, get_method, lur, ovdu
+from method.evaluation import evaluate, pooled_metrics
 
 
 class RegistryTests(unittest.TestCase):
@@ -38,7 +38,7 @@ class RegistryTests(unittest.TestCase):
                 checkpoint = {"method": name, "train": vars(cfg), "state_dict": state}
                 seen = []
 
-                def run(args, data, restored, runs):
+                def run(args, data, restored, runs, state=state, seen=seen):
                     self.assertIs(restored, state)
                     for gamma, folder, loader, metrics in runs:
                         self.assertIsNone(loader)
@@ -51,7 +51,7 @@ class RegistryTests(unittest.TestCase):
                 with (
                     patch("torch.load", return_value=checkpoint) as load,
                     patch("torch.save") as save,
-                    patch("data.officehome.load_splits", return_value=({}, {}, [])),
+                    patch("data.officehome.load_splits", return_value=({}, [])),
                     patch("data.dataloader.DomainUnlearningDataLoader") as dataset,
                     patch.dict(METHODS, {name: run}),
                 ):
@@ -121,7 +121,7 @@ class RegistryTests(unittest.TestCase):
         with (
             TemporaryDirectory() as tmp,
             patch.dict(METHODS, {"ovdu": run}),
-            patch("data.officehome.load_splits", return_value=({}, {}, [])),
+            patch("data.officehome.load_splits", return_value=({}, [])),
             patch("data.dataloader.DomainUnlearningDataLoader") as dataset,
         ):
             (Path(tmp) / "office_home_dg").mkdir()
@@ -150,36 +150,33 @@ class RegistryTests(unittest.TestCase):
 
 
 class EvaluationTests(unittest.TestCase):
-    def test_domain_weighting_and_selectivity(self):
-        outputs, baseline = {}, {}
-        for d, labels, preds in zip(
-            DOMAINS, ([0, 1], [0, 0, 0, 1], [0, 1], [0, 1]), ([1, 0], [0, 0, 0, 0], [0, 0], [0, 1])
-        ):
-            outputs[d] = {"labels": np.array(labels), "preds": np.array(preds)}
-            baseline[d] = {"labels": np.array(labels), "preds": np.array(labels)}
-        result = config_metrics(outputs, baseline, DOMAINS[:2], DOMAINS[2:], [0], [1])
-        values = result["primary_quantities"]
-        self.assertEqual(
-            (values["A_f_seen"], values["A_f_unseen"], values["A_f_all"]), (0.5, 0, 0.375)
-        )
-        self.assertEqual(
-            (values["A_r_seen"], values["A_r_unseen"], values["A_r_all"]), (1, 0.5, 0.75)
-        )
-        derived = result["derived_quantities"]
-        self.assertAlmostEqual(derived["H_seen"], 2 / 3)
-        self.assertAlmostEqual(derived["H_seen_old"], 0.6)
-        self.assertEqual((derived["gap_f"], derived["gap_r"]), (0.5, 0.5))
-        self.assertEqual(
-            (derived["S_seen"], derived["S_unseen"], derived["S_ratio"]), (0.5, 0.5, 1)
-        )
+    def test_sample_weighted_partitions(self):
+        predictions = {
+            d: {"labels": np.array(labels), "preds": np.array(preds)}
+            for d, labels, preds in zip(
+                DOMAINS,
+                ([0, 1], [0, 0, 0, 1], [0, 1], [0, 1]),
+                ([1, 0], [0, 0, 0, 0], [0, 0], [0, 1]),
+            )
+        }
+        metrics = {"seen": [0], "heldout": [1]}
+        evaluate(predictions, DOMAINS[:2], metrics)
+        # 遗忘侧 3/6 正确。按域等权会误算成 (0/2 + 3/4) / 2 = 37.5%。
+        self.assertEqual(metrics["pooled"], {"F": 50.0, "R": 75.0, "HM": 60.0})
+        self.assertEqual(metrics["partitions"]["seen"], {"F": 75, "R": 100, "HM": 40})
+        unseen = metrics["partitions"]["unseen"]
+        self.assertEqual((unseen["F"], unseen["R"]), (0, 50))
+        self.assertAlmostEqual(unseen["HM"], 200 / 3)
 
-    def test_undefined_partitions_and_zero_denominator(self):
+    def test_no_unseen_classes_and_zero_denominator(self):
         data = {
             d: {"labels": np.array([0]), "preds": np.array([int(d != DOMAINS[0])])} for d in DOMAINS
         }
-        result = config_metrics(data, data, DOMAINS[:1], DOMAINS[1:], [0], [])
-        for block in result.values():
-            for key, value in block.items():
-                if "unseen" in key or key in ("gap_f", "gap_r", "S_ratio"):
-                    self.assertIsNone(value, key)
-        self.assertEqual(result["derived_quantities"]["H_all"], 0)
+        metrics = {"seen": [0], "heldout": []}
+        evaluate(data, DOMAINS[:1], metrics)
+        self.assertEqual(metrics["pooled"], {"F": 100, "R": 0, "HM": 0})
+        self.assertEqual(metrics["partitions"]["seen"], metrics["pooled"])
+        self.assertIsNone(metrics["partitions"]["unseen"])
+        data["art"]["preds"] = np.array([0, 0])
+        with self.assertRaisesRegex(ValueError, "Invalid predictions"):
+            pooled_metrics(data, ["art"])

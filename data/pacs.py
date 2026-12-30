@@ -16,7 +16,7 @@ def validate_rows(rows):
             raise ValueError(f"Invalid PACS metadata in row {i}")
 
 
-def prepare(parquet, root, seed=None):
+def prepare(parquet, root):
     import pyarrow.parquet as pq
 
     root = Path(root)
@@ -53,25 +53,19 @@ class PACS:
     domains = DOMAINS
     classnames = CLASSES
 
-    def __init__(self, root, *, legacy_holdout=False):
+    def __init__(self, root):
         self.root = Path(root)
         manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
         validate_rows(manifest["rows"])
-        if legacy_holdout and not manifest.get("test"):
-            raise ValueError("Old PACS checkpoints require their original split manifest")
-        self.split_seed = manifest.get("seed") if legacy_holdout else None
-        test = set(manifest["test"]) if legacy_holdout else set()
+        # 保留原始行号对应的文件名。旧清单中的 test 索引不再切分图片池。
         self.train = {d: [] for d in DOMAINS}
-        self.val = {d: [] for d in DOMAINS} if legacy_holdout else {}
         for i, (domain, label) in enumerate(manifest["rows"]):
-            dest = self.val if i in test else self.train
-            dest[domain].append((str(self.root / "images" / f"{i:05d}.jpg"), label))
+            self.train[domain].append((str(self.root / "images" / f"{i:05d}.jpg"), label))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("parquet", type=Path, help="flwrlabs/pacs train parquet")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--seed", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    prepare(args.parquet, args.out, args.seed)
+    prepare(args.parquet, args.out)
