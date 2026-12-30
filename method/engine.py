@@ -1,4 +1,4 @@
-"""Shared PyTorch optimization and evaluation for the paired Office-Home batches."""
+"""Shared PyTorch optimization and evaluation for the paired domain batches."""
 
 from collections import defaultdict
 
@@ -45,7 +45,7 @@ def train_epochs(model, loader, cfg, device, optimizer, objective, *, scheduler=
 
 @torch.no_grad()
 def predict(model, data, device, logits):
-    """Preserve the sequential test loader's domain and class order."""
+    """Preserve the evaluation loader's domain and sample order."""
     model.eval()
     preds, labels = [], []
     for batch in data.test_loader:
