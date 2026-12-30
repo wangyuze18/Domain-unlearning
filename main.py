@@ -43,6 +43,11 @@ PAPER_SETTINGS = {
         "m_confuse": (0.3, 0.5, 0.75),
         "fisher_threshold": (None, 0.15, 0.3, 0.5, 0.7),
     },
+    "lur": {
+        "optim": ("adamw",),
+        "logits": ("cosine",),
+        "precision": ("fp32",),
+    },
 }
 
 
@@ -166,12 +171,20 @@ def parse(argv=None):
     if min(cfg.epochs, cfg.batch_size) < 1 or cfg.num_workers < 0:
         p.error("epochs and batch size must be positive, workers nonnegative")
     if args.method == "lur":
-        for key in ("lr", "alpha", "lambda_f", "momentum"):
+        for key in ("lr", "alpha", "lambda_f", "weight_decay", "eps"):
             value = settings[key]
             if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
                 p.error(f"lur {key} must be a finite nonnegative number")
-        if cfg.lr == 0 or cfg.momentum >= 1:
-            p.error("lur requires lr > 0 and 0 <= momentum < 1")
+        if cfg.lr == 0 or cfg.eps == 0:
+            p.error("lur requires positive lr and eps")
+        if (
+            not isinstance(cfg.betas, list)
+            or len(cfg.betas) != 2
+            or any(type(b) not in (int, float) or not 0 <= b < 1 for b in cfg.betas)
+        ):
+            p.error("lur betas must be two numbers in [0, 1)")
+        if type(cfg.chunk) is not int or cfg.chunk < 1:
+            p.error("lur chunk must be a positive integer")
         if not isinstance(cfg.first_order, bool):
             p.error("lur first_order must be a boolean")
     if not isinstance(cfg.save_model, bool):
@@ -239,8 +252,13 @@ def checkpoint_path(args, cfg, history):
     (gamma,) = cfg.gamma
     parts = ["+".join(cfg.forget), f"n{cfg.shots}", f"seed{cfg.seed}", f"cf{gamma:g}"]
     excluded = {"forget", "shots", "seed", "gamma", "save_model", "num_workers"}
+    if args.method == "lur":
+        # Keep the directory name short for multi-domain runs. These settings are fixed.
+        excluded.update({"optim", "precision", "logits", "evaluation_set"})
     for name in sorted(vars(cfg).keys() - excluded):
         value = getattr(cfg, name)
+        if isinstance(value, list):
+            value = "-".join(map(str, value))
         parts.append(f"{name}-{'auto' if value is None else value}")
     step = sum(epoch["steps"] for epoch in history)
     return args.model_root / args.method / "_".join(parts) / f"checkpoints_step_{step}.py"

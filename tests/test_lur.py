@@ -11,17 +11,21 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 
+from main import parse
 from method.lur.model import VisualLUR, load_clip
 from method.lur.training import lur_loss, train_lur
-from main import parse
 
 
 class LURConfigTests(unittest.TestCase):
     def test_defaults_and_overrides(self):
         _, cfg, _ = parse(["--method", "lur"])
         self.assertFalse(cfg.first_order)
-        self.assertGreater(cfg.alpha, 0)
-        self.assertEqual(cfg.lambda_f, 1)
+        self.assertEqual((cfg.epochs, cfg.lr, cfg.alpha, cfg.lambda_f), (5, 1e-5, 1e-6, 1.0))
+        self.assertEqual((cfg.optim, cfg.weight_decay, cfg.eps), ("adamw", 0.01, 1e-8))
+        self.assertEqual(cfg.betas, [0.9, 0.999])
+        self.assertEqual((cfg.logits, cfg.precision), ("cosine", "fp32"))
+        self.assertEqual((cfg.seed, cfg.shots, cfg.batch_size, cfg.chunk), (42, 8, 64, 16))
+        self.assertEqual(cfg.gamma, [0.25, 0.5, 0.75, 1.0])
         with TemporaryDirectory() as tmp:
             config = Path(tmp) / "train.yaml"
             config.write_text("alpha: 0.01\nlr: 0.02\nepochs: 2\n")
@@ -60,6 +64,28 @@ class LURConfigTests(unittest.TestCase):
             ):
                 parse(["--method", *args])
 
+    def test_invalid_training_settings(self):
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "train.yaml"
+            for option in (
+                "chunk: 0",
+                "chunk: 2.5",
+                "optim: sgd",
+                "betas: [0.9, 1]",
+                "betas: [0.9]",
+                "eps: 0",
+                "weight_decay: -0.1",
+                "logits: scaled",
+                "precision: fp16",
+            ):
+                config.write_text(option)
+                with (
+                    self.subTest(option=option),
+                    redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit),
+                ):
+                    parse(["--method", "lur", "--config", str(config)])
+
 
 class LURTests(unittest.TestCase):
     def setUp(self):
@@ -74,7 +100,7 @@ class LURTests(unittest.TestCase):
         with torch.no_grad():
             for param in visual.parameters():
                 param.copy_(sample(*param.shape))
-        self.model = VisualLUR(visual, F.normalize(sample(5, 3)), torch.tensor(2.5))
+        self.model = VisualLUR(visual, F.normalize(sample(5, 3)))
         self.params = tuple(self.model.visual.parameters())
         self.direction = [sample(*p.shape) for p in self.params]
         self.x = sample(8, 4)
@@ -153,17 +179,22 @@ class LURTests(unittest.TestCase):
     def test_one_outer_update_on_original_visual_encoder(self):
         _, cfg, _ = parse(["--method", "lur", "--forget", "art", "product"])
         cfg.alpha, cfg.lambda_f, cfg.epochs = self.alpha, self.weight, 1
+        cfg.chunk = 3  # split a domain and leave a partial chunk on both sides
         grads = torch.autograd.grad(self.objective(), self.params)
-        expected = [p.detach() - cfg.lr * g for p, g in zip(self.params, grads)]
+        expected = [
+            p.detach() * (1 - cfg.lr * cfg.weight_decay) - cfg.lr * g / (g.abs() + cfg.eps)
+            for p, g in zip(self.params, grads)
+        ]
         text = self.model.text.clone()
-        scale = self.model.scale.clone()
         batch = {"img": self.x, "label": self.y, "domain": self.domains, "forget": self.forget}
         history = train_lur(self.model, [batch], cfg, "cpu")
         self.assertEqual(history[0]["steps"], 1)
+        self.assertGreater(history[0]["grad_norm_mean"], 0)
+        self.assertEqual(history[0]["grad_norm_mean"], history[0]["grad_norm_max"])
         for p, target in zip(self.params, expected):
             torch.testing.assert_close(p, target)
         torch.testing.assert_close(self.model.text, text)
-        torch.testing.assert_close(self.model.scale, scale)
+        self.assertNotIn("scale", self.model.state_dict())
 
     def test_only_vit_changes_with_second_order_attention(self):
         import open_clip
@@ -189,7 +220,10 @@ class LURTests(unittest.TestCase):
         ):
             model = load_clip(None, ["chair", "cat", "dog"], "cpu")
         with torch.no_grad():
-            torch.testing.assert_close(model(images), clip.get_logits(images, tokens)[0])
+            image = F.normalize(clip.encode_image(images), dim=-1)
+            text = F.normalize(clip.encode_text(tokens), dim=-1)
+            torch.testing.assert_close(model(images), image @ text.T)
+            self.assertFalse(hasattr(model, "logit_scale"))
         before = {k: p.detach().clone() for k, p in clip.named_parameters()}
         _, cfg, _ = parse(["--method", "lur", "--forget", "art", "product"])
         cfg.epochs = 1
@@ -199,7 +233,7 @@ class LURTests(unittest.TestCase):
             with self.subTest(name=name):
                 if name.startswith("visual."):
                     self.assertTrue(p.requires_grad)
-                    self.assertTrue(torch.isfinite(p.grad).all())
+                    self.assertIsNone(p.grad)  # gradients are released after each epoch
                     self.assertFalse(torch.equal(p, before[name]))
                 else:
                     self.assertFalse(p.requires_grad)

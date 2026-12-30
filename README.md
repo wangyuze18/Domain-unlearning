@@ -43,7 +43,7 @@ python summarize.py outputs > summary.csv
 |---|---|---|---|
 | ADU | [train.yaml](config/adu/train.yaml) | [test.yaml](config/adu/test.yaml) | 8-shot，四档类别比例，50 轮，固定文本模板 |
 | OVDU | [train.yaml](config/ovdu/train.yaml) | [test.yaml](config/ovdu/test.yaml) | 8-shot，四档类别比例，10 轮，自动选择 Fisher 阈值 |
-| LUR | [train.yaml](config/lur/train.yaml) | [test.yaml](config/lur/test.yaml) | 8-shot，10 轮，完整二阶梯度，只更新 ViT 视觉编码器 |
+| LUR | [train.yaml](config/lur/train.yaml) | [test.yaml](config/lur/test.yaml) | 8-shot，四档类别比例，5 轮，余弦交叉熵，完整二阶梯度，AdamW 更新 ViT |
 
 ### 数据集和全量组合实验
 
@@ -108,7 +108,7 @@ gamma: [1.0]
 - ADU 和 OVDU 默认使用 `shots: 8` 和 `gamma: [0.25, 0.5, 0.75, 1.0]`。Office-Home 各档分别训练 512、1,024、1,568、2,080 张，均评测 15,588 张。使用 `--shots all --gamma 1` 可训练全部图片。
 - `--shots all` 使用每个域内已见类的全部训练图。指定整数时，每域每个已见类最多抽取该数量的图片。数据和种子相同时，改变遗忘域组合不会改变各域抽取的图片。
 - `--gamma`（同 `--class-fraction`）控制训练可见的类别比例。传入 `--gamma 0.25 0.5 0.75 1` 时按 Python 的 `round(类别数 * gamma)` 取整。Office-Home 依次使用 16、32、49、65 个已见类，PACS 为 2、4、5、7 个，Mini-DomainNet 为 32、63、94、126 个。分类候选和评测图片始终覆盖全部类别。γ 等于 1 时未见类指标为空。
-- 三种方法共用原生 PyTorch 训练循环和配对采样器。每步默认最多取 64 张遗忘图和 64 张保留图，短侧循环，尾批保留。ADU 使用整批，OVDU 和 LUR 按域标签拆分。Fisher 预计算只使用两侧各自的原始批次，每侧最多 10 批，随后恢复首轮的采样顺序。
+- 三种方法共用配对采样器。每步默认最多取 64 张遗忘图和 64 张保留图，短侧循环，尾批保留。ADU 使用整批，OVDU 和 LUR 按域标签拆分。LUR 在每侧分块计算梯度。Fisher 预计算只使用两侧各自的原始批次，每侧最多 10 批，随后恢复首轮的采样顺序。
 - 所有 γ 和零样本基线共用完整的顺序评测清单。每个 γ 都从原始预训练模型独立训练，OVDU 复用相同全图清单上的零样本预测。训练和测试均采用 OpenCLIP 的 224 像素缩放、中心裁剪和归一化。相较于作者 ADU 的实现，这里取消了随机裁剪和水平翻转，并采用 OVDU 的配对采样。
 - `--config` 可以只写需要覆盖的训练字段，命令行优先。`--test-config` 指定完整的测试 YAML，训练后评估和单独复测共用。
 - 三种方法默认 `save_model: false`。加 `--no-save-model` 可覆盖配置里的保存选项。使用 `--model <路径> --evaluation` 复测时，程序从检查点读取方法、遗忘域、随机种子、shots 和 γ，自动选择该方法的测试配置。无需指定 `--method`。复测会跳过训练且不会再次保存模型，结果默认写入对应实验结果目录的 `test/`。重复实验请用 `--output` 指定新目录。
@@ -133,9 +133,9 @@ $$
 J(\theta) = R(\theta) - \lambda_f F(\theta').
 $$
 
-这里的 $\theta$ 包含 OpenCLIP 的整个 `model.visual`，包括图像分块嵌入、类别和位置嵌入、12 个 Transformer 块、归一化层以及 `visual.proj`。冻结文本编码器、文本投影和 `logit_scale`，只预计算一次模板 `a photo of {name}` 的归一化文本向量。
+这里的 $\theta$ 包含 OpenCLIP 的整个 `model.visual`，包括图像分块嵌入、类别和位置嵌入、12 个 Transformer 块、归一化层以及 `visual.proj`。文本编码器和文本投影冻结，模板 `a photo of {name}` 的归一化文本向量只计算一次。与 OVDU 的交叉熵项相同，保留侧和遗忘侧都直接将归一化图像向量与归一化文本向量的点积作为 logits。训练和评估均不使用 CLIP 的 `logit_scale`。
 
-每一步用保留图计算临时 ViT 权重 $\theta'$，再用这套权重对遗忘图做前向传播。默认保留内层梯度的计算图，外层 SGD 对原始 ViT 权重更新一次。训练和评估都使用原图重新计算视觉特征。每个 γ 从同一份预训练权重和新的优化器开始。`metrics.history` 分别记录正值 `L_retain`、`L_forget` 以及带符号的 `L_total`。
+每一步用保留图计算临时 ViT 权重 $\theta'$，再用这套权重计算遗忘梯度。默认按块重算保留侧的 Hessian 向量积，得到完整二阶梯度。每对批次只对原始 ViT 做一次 AdamW 更新。每个 γ 从同一份预训练权重和新的优化器开始。
 
 ```bash
 # 完整二阶 LUR，训练后直接评估
@@ -148,9 +148,10 @@ python main.py --method lur --forget art --gamma 0.5 --shots 8 --first-order --o
 python main.py --method lur --forget art --gamma 0.5 --shots 8 --alpha 0 --output runs/neggrad
 ```
 
-- [训练配置](config/lur/train.yaml) 中的 `alpha`（内层步长）和 `lr`（外层学习率）默认均为 0.001，`lambda_f` 为 1，SGD 动量为 0.9。这些是本仓库的实验起点。命令行可用 `--alpha`、`--lambda-f`、`--first-order` 覆盖，其他训练参数可通过 `--config` 设置。
-- 二阶 LUR 的保留分支使用 PyTorch 的数学注意力后端，支持对注意力梯度求导。整个 ViT 的二阶计算需要较多显存，显存有限时可在训练 YAML 中减小每侧的 `batch_size`。CPU 训练还可将训练和测试配置中的 `num_workers` 都设为 0。
-- LUR 的检查点保存完整的 ViT、固定文本向量、温度系数和训练配置。复测仍需要原始 ViT-B/16 权重和同一份样本清单来计算零样本基线。`metrics.editable` 为 `visual`。复测旧版仅含视觉投影的权重时，程序将其装回原始 ViT，并标注 `visual.proj`。
+- [五轮训练配置](config/lur/train.yaml) 使用全局种子 42、8-shot 和四档 γ。内层步长 `alpha=1e-6`，遗忘权重 `lambda_f=1`。外层 AdamW 使用 `lr=1e-5`、`weight_decay=0.01`、`betas=[0.9, 0.999]` 和 `eps=1e-8`。训练与评估使用 FP32，CUDA 上关闭 TF32。
+- 每侧的 `batch_size` 为 64，`chunk` 为 16。域权重按每侧整个批次的样本数计算，分块和尾块都沿用这组权重。显存有限时可以在 `--config` 指定的 YAML 中调小 `chunk`，保持批大小和更新步数不变。命令行可用 `--alpha`、`--lambda-f`、`--first-order` 做消融。
+- `metrics.history` 记录每轮的 `L_retain`、`L_forget`、带符号的 `L_total`、梯度范数均值和最大值。`metrics.pooled` 分别按两侧全部样本计算遗忘准确率 F、保留准确率 R 和 HM(100−F, R)，单位为百分数，另保留逐域等权指标。
+- 检查点保存完整 ViT、固定文本向量和训练配置。复测仍需原始 ViT-B/16 权重和同一份样本清单来计算零样本基线。加载旧检查点时会忽略 `scale`。旧版仅含视觉投影的权重会装回原始 ViT，并在 `metrics.editable` 中标注 `visual.proj`。
 
 ## ADU 和 OVDU 论文参数
 
@@ -214,7 +215,7 @@ assert run is METHODS["ovdu"] is ovdu.run
 |---|---|---|
 | `adu` | [adu.py](method/adu.py) | [视觉提示和 InstaPG](method/adu/model.py)、[损失和 SGD 调度](method/adu/training.py)、[样本加权评估](method/adu/evaluation.py) |
 | `ovdu` | [ovdu.py](method/ovdu.py) | [CLIP 编码](method/ovdu/model.py)、[Fisher 掩码](method/ovdu/fisher.py)、[TMS 损失和 AdamW 更新](method/ovdu/tms.py) |
-| `lur` | [lur.py](method/lur.py) | [视觉编码器和冻结的文本特征](method/lur/model.py)、[可微内层更新与外层优化](method/lur/training.py) |
+| `lur` | [lur.py](method/lur.py) | [余弦相似度](method/lur/model.py)、[分块二阶梯度](method/lur/grad.py)、[LUR 目标和 AdamW 更新](method/lur/training.py) |
 
 三个入口文件均将同名目录设为子模块搜索路径，例如 `from method.ovdu.fisher import fisher_mask`。只在 `method/` 根目录放 `__init__.py`，避免 Python 优先加载同名子包而跳过入口文件。
 
@@ -224,9 +225,8 @@ assert run is METHODS["ovdu"] is ovdu.run
 - [data/officehome.py](data/officehome.py) 负责 Office-Home 压缩包解析、目录读取、域次序和类别映射。Office-Home 的 15,588 张图全部参与全量实验。
 - [data/dataloader.py](data/dataloader.py) 统一按遗忘域和保留域分组、选取已见类，负责每域抽样、配对组批和按域整理预测。训练批次包含 `img`、`label`、`domain` 和布尔掩码 `forget`。
 - [data/common.py](data/common.py) 负责读取全局种子、校验域名和写入实验元数据。
-- [method/engine.py](method/engine.py) 统一执行域分组、反向传播、梯度掩码、优化器更新、逐轮调度、损失记录和预测。
+- [method/engine.py](method/engine.py) 负责 ADU、OVDU 的训练循环和三种方法共用的预测流程。LUR 在自己的训练循环中分块累积梯度。
 - [method/evaluation.py](method/evaluation.py) 为 OVDU 和 LUR 计算已见类、未见类及全类别的分域指标、调和平均和选择性。
-- [实验分支的历史报告](https://github.com/wangyuze18/Domain-unlearning/tree/experiment/officehome-openclip/results) 单独保存，当前训练无需读取这些报告。
 
 ### 独立构建数据加载器
 

@@ -340,7 +340,7 @@ class DataTests(unittest.TestCase):
 
         args, _, _ = parse(["--method", "lur", "--device", "cpu"])
         seed_everything(7)
-        initial = VisualLUR(Vision(), torch.randn(8, 3), torch.tensor(1.0))
+        initial = VisualLUR(Vision(), torch.nn.functional.normalize(torch.randn(8, 3), dim=-1))
         with patch("method.lur.model.load_clip", side_effect=lambda *args: deepcopy(initial)):
             _, trained = list(run(args, data, None, runs([0.5, 1.0])))
             _, model, pred, metrics = trained
@@ -352,7 +352,12 @@ class DataTests(unittest.TestCase):
             torch.testing.assert_close(alone.state_dict(), model.state_dict(), rtol=0, atol=0)
             _, loaded, restored, info = next(run(args, data, model.state_dict(), runs([1.0])))
             torch.testing.assert_close(loaded.state_dict(), model.state_dict(), rtol=0, atol=0)
-            legacy = {"proj": model.visual.proj, "text": model.text, "scale": model.scale}
+            self.assertIn("pooled", info)
+            self.assertNotIn("scale", loaded.state_dict())
+            scaled = {**model.state_dict(), "scale": torch.tensor(100.0)}
+            _, previous, _, _ = next(run(args, data, scaled, runs([1.0])))
+            torch.testing.assert_close(previous.state_dict(), model.state_dict(), rtol=0, atol=0)
+            legacy = {"proj": model.visual.proj, "text": model.text, "scale": scaled["scale"]}
             _, old, _, old_info = next(run(args, data, legacy, runs([1.0])))
             self.assertEqual(old_info["editable"], "visual.proj")
             torch.testing.assert_close(old.visual.stem.weight, initial.visual.stem.weight)

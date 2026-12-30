@@ -1,14 +1,20 @@
+# The five-epoch baseline uses the shared seed (42 in config/global.yaml).
 forget: [art]
-gamma: [0.25, 0.5, 0.75, 1.0]
 shots: 8
+gamma: [0.25, 0.5, 0.75, 1.0]
+epochs: 5
 batch_size: 64  # per side
 num_workers: 4
 save_model: false
-
-# LUR updates the entire ViT (CLIP visual tower). Text and temperature are frozen.
-epochs: 10
-lr: 0.001       # outer SGD step
-momentum: 0.9
-alpha: 0.001    # virtual retain step, 0 gives NegGrad+
-lambda_f: 1.0   # subtract the positive forget CE once
-first_order: false  # true drops the Hessian term
+lr: 1.0e-5
+alpha: 1.0e-6  # virtual retain step, 0 gives NegGrad+
+lambda_f: 1.0
+first_order: false
+optim: adamw
+weight_decay: 0.01
+betas: [0.9, 0.999]
+eps: 1.0e-8
+logits: cosine
+chunk: 16  # images per forward pass, independent of the logical batch size
+precision: fp32
+evaluation_set: all
