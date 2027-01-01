@@ -107,7 +107,7 @@ class LURTests(unittest.TestCase):
         self.forget = (self.domains == 0) | (self.domains == 2)
         self.alpha, self.weight = 0.23, 0.7
 
-    def objective(self):
+    def reference_losses(self):
         # 独立整批参考实现，只用于验证分块二阶梯度。
         def domain_loss(logits, side):
             domains, labels = self.domains[side], self.y[side]
@@ -125,13 +125,15 @@ class LURTests(unittest.TestCase):
             for (k, p), g in zip(self.model.named_parameters(), grads, strict=True)
         }
         logits = torch.func.functional_call(self.model, virtual, (self.x[self.forget],))
-        return retain - self.weight * domain_loss(logits, self.forget)
+        forget_ce = domain_loss(logits, self.forget)
+        # 用原始正交叉熵独立计算总损失，校验改写前后的更新等价。
+        return torch.stack([retain, -forget_ce, retain - self.weight * forget_ce])
 
     def test_chunked_gradient_matches_full_objective(self):
-        for alpha in (0.0, 1e-6, 0.23):
+        for alpha in (0.0, 1e-6, 1e-3, 0.23):
             self.alpha = alpha
-            reference = self.objective()
-            expected = torch.autograd.grad(reference, self.params)
+            reference = self.reference_losses()
+            expected = torch.autograd.grad(reference[-1], self.params)
             for chunk in (1, 3, 16):
                 with self.subTest(alpha=alpha, chunk=chunk):
                     losses, grads = full_gradient(
@@ -144,17 +146,18 @@ class LURTests(unittest.TestCase):
                         self.weight,
                         chunk,
                     )
-                    torch.testing.assert_close(losses[2], reference, atol=1e-12, rtol=1e-10)
+                    torch.testing.assert_close(losses, reference, atol=1e-12, rtol=1e-10)
                     for actual, target in zip(grads, expected, strict=True):
                         torch.testing.assert_close(actual, target, atol=1e-12, rtol=1e-10)
 
     def test_second_order_matches_finite_difference(self):
         start = [p.detach().clone() for p in self.params]
-        loss = self.objective()
+        _, full = full_gradient(
+            self.model, self.x, self.y, self.domains, self.forget, self.alpha, self.weight, chunk=3
+        )
         for p, original in zip(self.params, start):
             self.assertIsNone(p.grad)
             torch.testing.assert_close(p, original, rtol=0, atol=0)
-        full = torch.autograd.grad(loss, self.params)
 
         # Perturb the entire visual tower, recomputing its virtual update each time.
         h = 1e-5
@@ -163,7 +166,7 @@ class LURTests(unittest.TestCase):
             with torch.no_grad():
                 for p, original, direction in zip(self.params, start, self.direction):
                     p.copy_(original + sign * h * direction)
-            vals.append(self.objective().detach())
+            vals.append(self.reference_losses()[-1].detach())
         actual = sum((g * d).sum() for g, d in zip(full, self.direction))
         torch.testing.assert_close(actual, (vals[0] - vals[1]) / (2 * h), atol=1e-8, rtol=1e-6)
 
@@ -174,7 +177,7 @@ class LURTests(unittest.TestCase):
             F.cross_entropy(logits[self.domains == d], self.y[self.domains == d]) for d in range(4)
         ]
         expected = (ce[1] + ce[3]) / 2 - self.weight * (ce[0] + ce[2]) / 2
-        actual = self.objective()
+        actual = self.reference_losses()[-1]
         torch.testing.assert_close(actual, expected)
         torch.testing.assert_close(
             torch.autograd.grad(actual, self.params),
@@ -185,7 +188,7 @@ class LURTests(unittest.TestCase):
         _, cfg, _ = parse(["--method", "lur", "--forget", "art", "product"])
         cfg.alpha, cfg.lambda_f, cfg.epochs = self.alpha, self.weight, 1
         cfg.chunk = 3  # split a domain and leave a partial chunk on both sides
-        grads = torch.autograd.grad(self.objective(), self.params)
+        grads = torch.autograd.grad(self.reference_losses()[-1], self.params)
         expected = [
             p.detach() * (1 - cfg.lr * cfg.weight_decay) - cfg.lr * g / (g.abs() + cfg.eps)
             for p, g in zip(self.params, grads)
@@ -194,6 +197,12 @@ class LURTests(unittest.TestCase):
         batch = {"img": self.x, "label": self.y, "domain": self.domains, "forget": self.forget}
         history = train_lur(self.model, [batch], cfg, "cpu")
         self.assertEqual(history[0]["steps"], 1)
+        self.assertLess(history[0]["L_forget"], 0)
+        self.assertAlmostEqual(
+            history[0]["L_total"],
+            history[0]["L_retain"] + cfg.lambda_f * history[0]["L_forget"],
+            places=6,
+        )
         self.assertGreater(history[0]["grad_norm_mean"], 0)
         self.assertEqual(history[0]["grad_norm_mean"], history[0]["grad_norm_max"])
         for p, target in zip(self.params, expected):

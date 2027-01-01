@@ -26,26 +26,27 @@ def _summed_grad(model, named, side, chunk, *, retain):
     with sdpa_kernel(SDPBackend.MATH) if retain else nullcontext():
         for images, labels, weights in _chunks(*side, chunk):
             logits = model(images) if retain else functional_call(model, named, (images,))
-            loss = (F.cross_entropy(logits, labels, reduction="none") / weights).sum()
+            ce = (F.cross_entropy(logits, labels, reduction="none") / weights).sum()
+            loss = ce if retain else -ce
             losses.append(loss.detach())
             part = torch.autograd.grad(loss, params)
             if grads is None:
                 grads = list(part)
             else:
                 torch._foreach_add_(grads, part)
-            del logits, loss, part
+            del logits, ce, loss, part
     return torch.stack(losses).sum(), grads
 
 
 def full_gradient(model, images, labels, domains, forget, alpha, lambda_f, chunk):
-    """R、F 为保留和遗忘交叉熵。目标为 R(θ) − λ F(θ − α∇R(θ))。"""
+    """L_r = CE_r，L_f = −CE_f。目标为 L_r(θ) + λ_f L_f(θ′)，θ′ = θ − α∇L_r(θ)。"""
     named = dict(model.visual.named_parameters(prefix="visual"))
     params = tuple(named.values())
     retain = images[~forget], labels[~forget], domains[~forget]
     erase = images[forget], labels[forget], domains[forget]
     loss_r, grad_r = _summed_grad(model, named, retain, chunk, retain=True)
 
-    # 用保留梯度构造临时权重 θ′。把它当叶子求 v=∇F(θ′)，原模型参数保持不变。
+    # 用保留梯度构造临时权重 θ′。把它当叶子求 v = ∇L_f(θ′)，原模型参数保持不变。
     with torch.no_grad():
         fast = {
             key: torch.add(param, grad, alpha=-alpha).requires_grad_(True)
@@ -53,14 +54,14 @@ def full_gradient(model, images, labels, domains, forget, alpha, lambda_f, chunk
         }
     loss_f, vector = _summed_grad(model, fast, erase, chunk, retain=False)
     del fast
-    losses = torch.stack([loss_r, loss_f, loss_r - lambda_f * loss_f])
+    losses = torch.stack([loss_r, loss_f, loss_r + lambda_f * loss_f])
 
-    # 链式法则给出 ∇R − λv + αλ H_R v。先放入 −λv，再逐块累加另外两项。
-    # 只在保留侧重建二阶图。将 (1, αλv) 传给 autograd 即可求和，无需构造 Hessian。
+    # v 已包含负交叉熵的符号。链式法则给出 ∇L_r + λ_f v − αλ_f H_r v。
+    # 先放入 λ_f v，再逐块用 (1, −αλ_f v) 求保留梯度与 Hessian 向量积之和。
     del grad_r
     with torch.no_grad():
-        grads = list(torch._foreach_mul(vector, -lambda_f))
-        torch._foreach_mul_(vector, alpha * lambda_f)
+        grads = list(torch._foreach_mul(vector, lambda_f))
+        torch._foreach_mul_(vector, -alpha * lambda_f)
     with sdpa_kernel(SDPBackend.MATH):
         for x, y, weights in _chunks(*retain, chunk):
             loss = (F.cross_entropy(model(x), y, reduction="none") / weights).sum()
